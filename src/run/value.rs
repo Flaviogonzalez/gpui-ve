@@ -173,6 +173,7 @@ pub struct Cell<'a> {
     pub value: Shared<Value<'a>>,
     /// Who makes its value, the first time that someone asks for it.
     pub make: RefCell<Option<Value<'a>>>,
+    pub lock: Lock,
 }
 
 #[derive(Default)]
@@ -265,8 +266,50 @@ pub enum Place<'a> {
     Item(Rc<List<'a>>, usize),
     /// Maybe there is nothing there yet.
     Entry(Shared<Map<'a>>, Value<'a>),
+    /// What a lock has, while someone has it.
+    Guard(Shared<Value<'a>>, Guard<'a>),
     /// Inside of a value that is not shared: a field, or what a `Some` has.
     Part(Rc<Place<'a>>, usize),
+}
+
+/// Who has a lock. It goes back when nobody has this.
+pub struct Guard<'a> {
+    pub cell: Rc<Cell<'a>>,
+    pub is_write: bool,
+    pub is_gone: std::cell::Cell<bool>,
+    pub is_panicking: Rc<std::cell::Cell<bool>>,
+    /// It already was when this was taken.
+    pub was_panicking: bool,
+}
+
+impl Guard<'_> {
+    pub fn leave(&self) {
+        if self.is_gone.replace(true) {
+            return;
+        }
+        let lock = &self.cell.lock;
+        match self.is_write {
+            true => lock.writer.set(None),
+            false => lock.readers.update(|it| it.saturating_sub(1)),
+        }
+    }
+}
+
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        if self.is_write && !self.is_gone.get() && !self.was_panicking && self.is_panicking.get() {
+            self.cell.lock.is_poisoned.set(true);
+        }
+        self.leave();
+    }
+}
+
+/// Who has a `Mutex` or a `RwLock`, by the number of the thread.
+#[derive(Default)]
+pub struct Lock {
+    pub writer: std::cell::Cell<Option<usize>>,
+    pub readers: std::cell::Cell<usize>,
+    pub is_poisoned: std::cell::Cell<bool>,
 }
 
 pub struct Struct<'a> {
@@ -364,6 +407,9 @@ pub struct At<'a> {
     /// The `impl` it is in.
     pub block: Option<&'a syn::ItemImpl>,
     scope: Rc<Scope<'a>>,
+    /// How many names of its scope can be seen from here. The ones that come after a closure
+    /// can be called as one that it uses.
+    seen: usize,
 }
 
 struct Local<'a> {
@@ -378,7 +424,7 @@ struct Local<'a> {
 #[derive(Default)]
 pub struct Scope<'a> {
     names: RefCell<Vec<Local<'a>>>,
-    parent: Option<Rc<Scope<'a>>>,
+    parent: Option<(Rc<Scope<'a>>, usize)>,
 }
 
 impl<'a> At<'a> {
@@ -390,6 +436,16 @@ impl<'a> At<'a> {
             returns: Rc::default(),
             block: None,
             scope: Rc::default(),
+            seen: usize::MAX,
+        }
+    }
+
+    /// What is seen now, whatever comes after.
+    pub fn until_now(&self) -> Self {
+        let count = self.scope.names.borrow().len();
+        Self {
+            seen: self.seen.min(count),
+            ..self.clone()
         }
     }
 
@@ -398,8 +454,9 @@ impl<'a> At<'a> {
         Self {
             scope: Rc::new(Scope {
                 names: RefCell::default(),
-                parent: Some(self.scope.clone()),
+                parent: Some((self.scope.clone(), self.until_now().seen)),
             }),
+            seen: usize::MAX,
             ..self.clone()
         }
     }
@@ -408,6 +465,7 @@ impl<'a> At<'a> {
     pub fn alone(&self) -> Self {
         Self {
             scope: Rc::default(),
+            seen: usize::MAX,
             ..self.clone()
         }
     }
@@ -471,7 +529,7 @@ impl<'a> At<'a> {
                 }
                 seen.push((scope.clone(), 1));
                 match &scope.parent {
-                    Some(parent) => scope = parent.clone(),
+                    Some((parent, _)) => scope = parent.clone(),
                     None => break,
                 }
             }
@@ -482,7 +540,7 @@ impl<'a> At<'a> {
         // What is around it is of others too.
         let mut around = Vec::new();
         let mut parent = self.scope.parent.as_ref();
-        while let Some(it) = parent {
+        while let Some((it, _)) = parent {
             around.push(Rc::as_ptr(it));
             parent = it.parent.as_ref();
         }
@@ -493,13 +551,14 @@ impl<'a> At<'a> {
     }
 
     fn local<T>(&self, name: &str, get: impl Fn(&Local<'a>) -> T) -> Option<T> {
-        let mut scope = Some(&self.scope);
-        while let Some(here) = scope {
+        let mut scope = Some((&self.scope, self.seen));
+        while let Some((here, seen)) = scope {
             let names = here.names.borrow();
-            if let Some(local) = names.iter().rev().find(|it| it.name == name) {
+            let mut names = names[..names.len().min(seen)].iter();
+            if let Some(local) = names.rfind(|it| it.name == name) {
                 return Some(get(local));
             }
-            scope = here.parent.as_ref();
+            scope = here.parent.as_ref().map(|it| (&it.0, it.1));
         }
         None
     }
@@ -616,7 +675,7 @@ impl<'a> Struct<'a> {
 impl<'a> Place<'a> {
     pub fn read(&self) -> Value<'a> {
         let found = match self {
-            Self::Slot(slot) => Some(slot.borrow().clone()),
+            Self::Slot(slot) | Self::Guard(slot, _) => Some(slot.borrow().clone()),
             Self::Field(value, name) => value.get(name),
             Self::Item(list, index) => list.get(*index),
             Self::Entry(map, key) => map.borrow().at(key),
@@ -629,7 +688,7 @@ impl<'a> Place<'a> {
     /// What is there is another reference: writing goes to where that one leads.
     fn next(&self) -> Option<Rc<Place<'a>>> {
         let found = match self {
-            Self::Slot(slot) => slot.borrow().clone(),
+            Self::Slot(slot) | Self::Guard(slot, _) => slot.borrow().clone(),
             Self::Field(value, name) => value.get(name)?,
             Self::Item(list, index) => list.values.borrow().get(*index).cloned()?,
             _ => return None,
@@ -645,7 +704,7 @@ impl<'a> Place<'a> {
             return next.write(value);
         }
         match self {
-            Self::Slot(slot) => *slot.borrow_mut() = value,
+            Self::Slot(slot) | Self::Guard(slot, _) => *slot.borrow_mut() = value,
             Self::Field(it, name) => it.put(name, value),
             Self::Item(list, index) => list.put(*index, value),
             Self::Entry(map, key) => map.borrow_mut().put(key, value),
@@ -797,6 +856,7 @@ impl<'a> Value<'a> {
             ty,
             value: shared(value),
             make: RefCell::default(),
+            lock: Lock::default(),
         }))
     }
 

@@ -361,7 +361,10 @@ impl<'a> Machine<'a> {
                 return given.map(|it| self.typed(it, &returns)).transpose();
             }
             Code::Body(body, at) => (body, at),
-            Code::Done => return Err(Exit::Stop("it panics".into())),
+            Code::Done => {
+                let text = "`async fn` resumed after completion";
+                return self.panics(Value::str(text)).map(Some);
+            }
         };
         let running = Running {
             task: task.clone(),

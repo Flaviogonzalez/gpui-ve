@@ -55,6 +55,7 @@ cases!(
     slices,
     tasks,
     text,
+    threads,
     time,
     values,
 );
@@ -68,7 +69,7 @@ fn followed(code: &str) -> Result<Vec<String>, String> {
     let found = machine.eval(&call, &At::new(&NOWHERE, None));
     let found = match found.and_then(|it| machine.values(&it)) {
         Ok(Some(found)) => found,
-        Err(Exit::Stop(reason)) => return Err(reason),
+        Err(exit) => return Err(exit.reason().unwrap_or("it goes out".into())),
         _ => return Err("it is not known".into()),
     };
     let found = found.iter().map(|line| match line.read() {

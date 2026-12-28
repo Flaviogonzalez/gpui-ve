@@ -6,7 +6,7 @@ use crate::{
     Color, Condition, Content, Length, Method, Node, StyleRule, StyleValue, Text,
     read::source::Name,
     run::{
-        eval::{Exit, Machine, Result},
+        eval::{Machine, Result},
         ty::{ANY, Ty},
         value::{Element, Function, Hsla, Shared, Value, Values, shared},
     },
@@ -375,11 +375,13 @@ impl<'a> Machine<'a> {
                 let made = self.function(&function, arguments, &ANY);
                 match made {
                     Ok(made) => self.contents(&made)?,
-                    Err(Exit::Stop(reason)) => {
-                        self.note(format!("`{name}` is not drawn: {reason}"));
-                        Vec::new()
-                    }
-                    Err(exit) => return Err(exit),
+                    Err(exit) => match exit.reason() {
+                        Some(reason) => {
+                            self.note(format!("`{name}` is not drawn: {reason}"));
+                            Vec::new()
+                        }
+                        None => return Err(exit),
+                    },
                 }
             }
             _ => {

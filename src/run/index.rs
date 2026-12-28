@@ -72,7 +72,9 @@ impl<'a> Index<'a> {
         let mut counts = Counts(false);
         for (module, content) in &source.modules {
             for item in &content.items {
-                counts.visit_item(item);
+                if module.first().is_none_or(|it| it != "std") {
+                    counts.visit_item(item);
+                }
                 match item {
                     Item::Impl(block) if is_here(&block.attrs) => index.add(module, block),
                     Item::Trait(item) => {
@@ -330,6 +332,19 @@ impl<'ast> Visit<'ast> for Counts {
         syn::visit::visit_item_impl(self, it);
     }
 
+    fn visit_expr_method_call(&mut self, it: &'ast syn::ExprMethodCall) {
+        let names = ["try_lock", "try_read", "try_write", "is_poisoned"];
+        self.0 |= names.iter().any(|name| it.method == name);
+        syn::visit::visit_expr_method_call(self, it);
+    }
+
+    fn visit_item_use(&mut self, it: &'ast syn::ItemUse) {
+        let text = quote::quote!(#it).to_string();
+        let names = ["thread", "mpsc"];
+        let mut words = text.split(|it: char| !it.is_alphanumeric() && it != '_');
+        self.0 |= words.any(|word| names.contains(&word));
+    }
+
     fn visit_path(&mut self, it: &'ast syn::Path) {
         let names = [
             "strong_count",
@@ -339,6 +354,8 @@ impl<'ast> Visit<'ast> for Counts {
             "Weak",
             "BufWriter",
             "LineWriter",
+            "thread",
+            "mpsc",
         ];
         let mut segments = it.segments.iter();
         self.0 |= segments.any(|it| names.iter().any(|name| it.ident == name));

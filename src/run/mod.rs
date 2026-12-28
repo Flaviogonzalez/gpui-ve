@@ -21,6 +21,7 @@ mod pattern;
 mod plain;
 #[cfg(test)]
 mod tests;
+mod threads;
 mod ty;
 mod value;
 mod wait;
@@ -31,7 +32,7 @@ use serde_json::{Value as Json, json};
 use syn::visit_mut::VisitMut;
 
 use self::{
-    eval::{Exit, Machine},
+    eval::Machine,
     index::Index,
     value::{At, Value},
 };
@@ -198,10 +199,9 @@ fn run<'a>(
                 }
             };
         }
-        Err(Exit::Stop(reason)) => drawn.notes.push(reason),
-        Err(_) => {}
+        Err(exit) => drawn.notes.extend(exit.reason()),
     }
-    drawn.notes.extend(machine.notes);
+    drawn.notes.extend(std::mem::take(&mut machine.notes));
 }
 
 impl Machine<'_> {

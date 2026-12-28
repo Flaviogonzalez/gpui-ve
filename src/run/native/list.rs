@@ -4,6 +4,7 @@ use std::{cmp::Ordering, rc::Rc};
 
 use crate::run::{
     eval::{Exit, Machine, Result, settle},
+    threads::{out_of, out_of_range},
     ty::{ANY, Ty, Whole},
     value::{Kind, List, Map, Place, Value, Values, item},
 };
@@ -233,7 +234,21 @@ impl<'a> Machine<'a> {
         }
         let size = list.len();
         let count = given.first().and_then(Value::count);
-        let out = || Exit::Stop("it goes out of a list".into());
+        let out = || {
+            let index = count.unwrap_or_default();
+            let text = match name {
+                "remove" => format!("removal index (is {index}) should be < len (is {size})"),
+                "insert" => format!("insertion index (is {index}) should be <= len (is {size})"),
+                "swap_remove" => {
+                    format!("swap_remove index (is {index}) should be < len (is {size})")
+                }
+                "split_off" => {
+                    format!("`at` split index (is {index}) should be <= len (is {size})")
+                }
+                _ => return out_of(size, index),
+            };
+            Exit::Panic(Value::text(text))
+        };
         let like = |value: &Value<'a>| match list.get(0) {
             Some(first) => settle(value.clone(), &first),
             None => value.clone(),
@@ -675,11 +690,10 @@ impl<'a> Machine<'a> {
     }
 
     fn bounds_of(&mut self, range: &Value<'a>, size: usize) -> Result<'a, (usize, usize)> {
-        let bounds = match range.open() {
-            Value::Range(range) => bounds(&range, size),
-            _ => None,
-        };
-        bounds.ok_or_else(|| Exit::Stop("it goes out of a list".into()))
+        match range.open() {
+            Value::Range(range) => bounds(&range, size).ok_or_else(|| out_of_range(&range, size)),
+            _ => Err(Exit::Stop("it goes out of a list".into())),
+        }
     }
 
     fn joined(&mut self, values: Values<'a>, between: Option<&Value<'a>>) -> Result<'a> {
