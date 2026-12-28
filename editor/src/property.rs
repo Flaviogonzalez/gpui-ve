@@ -13,6 +13,8 @@ pub enum Property {
     ScreenHeight,
     /// What a text says.
     Text,
+    /// One of the texts that a copy can say, by its position in its component.
+    TextOfCopy(usize),
     /// The name of a component.
     Name,
     /// The file of the user's code that has the states of the view.
@@ -100,7 +102,7 @@ impl Property {
     pub fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Text | Self::Name | Self::FontFamily | Self::StatesFile
+            Self::Text | Self::TextOfCopy(_) | Self::Name | Self::FontFamily | Self::StatesFile
         )
     }
 
@@ -115,6 +117,7 @@ impl Property {
             Self::Y => Some(component.at.unwrap_or_default().y.to_string()),
             Self::Text => match component.content(path)? {
                 Content::Text(text) => Some(text.clone()),
+                Content::Property(name) => component.default_text(name).map(str::to_owned),
                 _ => None,
             },
             _ => self.read_node(component.node(path)?),
@@ -148,6 +151,7 @@ impl Property {
             Self::ScreenWidth
             | Self::ScreenHeight
             | Self::Text
+            | Self::TextOfCopy(_)
             | Self::Name
             | Self::StatesFile
             | Self::X
@@ -222,12 +226,18 @@ impl Property {
     pub fn write(self, component: &mut Component, path: &[usize], text: &str) -> Option<()> {
         match self {
             Self::Text => {
-                let Content::Text(old) = component.content_mut(path)? else {
-                    return None;
-                };
-                *old = text.to_owned();
+                match component.content_mut(path)? {
+                    Content::Text(old) => *old = text.to_owned(),
+                    Content::Property(name) => {
+                        let name = name.clone();
+                        component.set_default_text(&name, text)?;
+                    }
+                    _ => return None,
+                }
                 return Some(());
             }
+            // It is in another component, so the document does it.
+            Self::TextOfCopy(_) => return None,
             Self::Name => {
                 // It is the one of its type in Rust.
                 let mut letters = text.chars();

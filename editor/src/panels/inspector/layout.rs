@@ -83,6 +83,13 @@ pub(super) fn layout(node: &Node, is_view: bool, editor: &Editor, cx: &Context<E
     let mut section = section("Layout");
     if is_div {
         section = section.child(row("Display").child(options(kinds, cx)));
+        let children = [("Free", false), ("Locked", true)].map(|(name, locked)| {
+            Choice::new(name, node.locked == locked, move |component, path| {
+                component.node_mut(path)?.locked = locked;
+                Some(())
+            })
+        });
+        section = section.child(row("Children").child(options(children, cx)));
     }
     if !is_view {
         section = section.children(size(node, editor, cx));

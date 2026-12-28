@@ -1,9 +1,9 @@
 //! Turns the body of a component into elements of GPUI.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{AnyElement, Axis, Div, IntoElement, ParentElement, SharedString, Styled, div, px, rgb};
-use gpui_ve::{Component, Condition, Content, Grid, Kind, Layout, Node, Place, StyleValue};
+use gpui_ve::{Component, Condition, Content, Grid, Input, Kind, Layout, Node, Place, StyleValue};
 use serde_json::Value;
 
 use super::Shown;
@@ -17,6 +17,7 @@ pub type Notes = BTreeSet<String>;
 /// A component at rest, with the default value of each property. While the button of the mouse is
 /// down it also finds out what is needed to know where a node can be dropped.
 pub(super) fn draw(
+    components: &[Component],
     shown: &Shown,
     lost: &[(Path, String)],
     areas: &Areas,
@@ -26,10 +27,13 @@ pub(super) fn draw(
 ) -> Option<AnyElement> {
     let component = shown.component;
     let mut drawing = Drawing {
+        components,
         component,
+        given: BTreeMap::new(),
         state: shown.state.map(|state| &state.name[..]),
         lost,
         is_ghost: false,
+        is_copy: false,
         areas,
         zoom,
         is_pressed,
@@ -40,13 +44,24 @@ pub(super) fn draw(
     Some(drawing.node(body, &[shown.root]))
 }
 
-pub fn notes(component: &Component) -> Notes {
+pub fn notes(components: &[Component]) -> Notes {
+    let mut notes = Notes::new();
+    for component in components {
+        notes.extend(notes_of(component, components));
+    }
+    notes
+}
+
+fn notes_of(component: &Component, components: &[Component]) -> Notes {
     let mut drawing = Drawing {
+        components,
         component,
+        given: BTreeMap::new(),
         // All of them.
         state: None,
         lost: &[],
         is_ghost: false,
+        is_copy: false,
         areas: &Areas::default(),
         zoom: 1.,
         is_pressed: false,
@@ -60,12 +75,18 @@ pub fn notes(component: &Component) -> Notes {
 }
 
 struct Drawing<'a> {
+    components: &'a [Component],
+    /// The one that has what is being drawn.
     component: &'a Component,
+    /// What its properties receive, when it is a copy.
+    given: BTreeMap<&'a str, Value>,
     state: Option<&'a str>,
     /// The data that is not there, with what uses it.
     lost: &'a [(Path, String)],
     /// It takes its space, and it is not seen.
     is_ghost: bool,
+    /// It is in a copy of a component, so it is not a part of this body and can't be selected.
+    is_copy: bool,
     areas: &'a Areas,
     zoom: f32,
     is_pressed: bool,
@@ -75,9 +96,58 @@ struct Drawing<'a> {
 
 impl<'a> Drawing<'a> {
     fn node(&mut self, node: &'a Node, path: &[usize]) -> AnyElement {
+        let mut element = self.element(node, path);
+        if self.dragged == Some(path) {
+            element = element.opacity(0.4);
+        }
+        style::scale(element.style(), self.zoom);
+        if self.is_ghost {
+            return element.invisible().into_any_element();
+        }
+        if self.is_copy {
+            return element.into_any_element();
+        }
+        let border = element.style().border_widths.clone();
+        self.areas.track(element, path, border).into_any_element()
+    }
+
+    /// As it is in the body of the component, with what the node says over it.
+    fn copy(&mut self, component: &'a Component, body: &'a Node, node: &'a Node) -> Div {
+        if !node.slots.is_empty() {
+            let note = format!("what is put in `{}` is not drawn", node.element);
+            self.notes.insert(note);
+        }
+        let given = node.properties.iter().filter_map(|(name, input)| {
+            let value = match input {
+                Input::Literal(value) => value,
+                Input::Property(from) => self.value(from)?,
+                Input::Handler(_) => return None,
+            };
+            Some((name.as_str(), value.clone()))
+        });
+        let given = given.collect();
+        let given = std::mem::replace(&mut self.given, given);
+        let owner = std::mem::replace(&mut self.component, component);
+        let state = self.state.take();
+        let was_copy = std::mem::replace(&mut self.is_copy, true);
+        let element = self.element(body, &[]);
+        self.is_copy = was_copy;
+        self.state = state;
+        self.component = owner;
+        self.given = given;
+        element
+    }
+
+    /// Not scaled yet.
+    fn element(&mut self, node: &'a Node, path: &[usize]) -> Div {
         let is_div = node.element == "div";
+        let mut components = self.components.iter();
+        let used = components.find(|component| component.name == node.element);
+        let used = used.and_then(|used| Some((used, used.body.as_ref()?)));
         let mut element = if is_div {
             div()
+        } else if let Some((component, body)) = used {
+            self.copy(component, body, node)
         } else {
             let note = format!("`{}` is not drawn, only its place", node.element);
             self.notes.insert(note);
@@ -100,7 +170,12 @@ impl<'a> Drawing<'a> {
 
         if is_div {
             for (index, content) in node.children().iter().enumerate() {
-                let path = [path, &[index]].concat();
+                // In a copy nothing has a path.
+                let path = if self.is_copy {
+                    Path::new()
+                } else {
+                    [path, &[index]].concat()
+                };
                 element = element.children(self.content(content, &path));
             }
             if let Some(state) = self.state.filter(|it| node.by_state && !node.has_state(it)) {
@@ -109,6 +184,7 @@ impl<'a> Drawing<'a> {
         }
         if let Some(Layout::Grid(grid)) = &node.layout
             && self.is_pressed
+            && !self.is_copy
         {
             let columns = (1..=grid.columns).map(|number| (Axis::Horizontal, number));
             let rows = (1..=most_rows(grid, node)).map(|number| (Axis::Vertical, number));
@@ -116,15 +192,7 @@ impl<'a> Drawing<'a> {
                 element = element.child(self.areas.probe(path, axis, number as i16));
             }
         }
-        if self.dragged == Some(path) {
-            element = element.opacity(0.4);
-        }
-        style::scale(element.style(), self.zoom);
-        if self.is_ghost {
-            return element.invisible().into_any_element();
-        }
-        let border = element.style().border_widths.clone();
-        self.areas.track(element, path, border).into_any_element()
+        element
     }
 
     fn content(&mut self, content: &'a Content, path: &[usize]) -> Option<AnyElement> {
@@ -133,7 +201,7 @@ impl<'a> Drawing<'a> {
             Content::Node(node) => return Some(self.node(node, path)),
             Content::Text(text) => SharedString::from(text.clone()),
             Content::Property(name) => {
-                let text = match self.default(name).and_then(Value::as_str) {
+                let text = match self.value(name).and_then(Value::as_str) {
                     Some(text) => text.to_owned(),
                     None => format!("{{{name}}}"),
                 };
@@ -141,15 +209,16 @@ impl<'a> Drawing<'a> {
             }
             Content::Data(data) => SharedString::from(format!("{{{data}}}")),
             Content::Slot(name) => {
-                let slot = {
-                    let mut slot = placeholder(name);
-                    style::scale(slot.style(), self.zoom);
-                    self.areas.track_text(slot, path)
-                };
-                return Some(slot.into_any_element());
+                let mut slot = placeholder(name);
+                style::scale(slot.style(), self.zoom);
+                return Some(if self.is_copy {
+                    slot.into_any_element()
+                } else {
+                    self.areas.track_text(slot, path).into_any_element()
+                });
             }
         };
-        if self.is_ghost {
+        if self.is_ghost || self.is_copy {
             return Some(text.into_any_element());
         }
         if self.lost.iter().any(|(lost, _)| lost == path) {
@@ -220,8 +289,8 @@ impl<'a> Drawing<'a> {
     /// Nobody is pointing at it or using it, so what depends on that doesn't hold.
     fn holds(&self, conditions: &[Condition]) -> bool {
         conditions.iter().all(|condition| match condition {
-            Condition::Is(name, value) => self.default(name) == Some(value),
-            Condition::Has(name) => self.default(name).is_some(),
+            Condition::Is(name, value) => self.value(name) == Some(value),
+            Condition::Has(name) => self.value(name).is_some(),
             Condition::State(name) => self.state.is_none_or(|state| state == name),
             // It is not known, and what is being made has to be seen.
             Condition::Data(_) => true,
@@ -230,7 +299,11 @@ impl<'a> Drawing<'a> {
         })
     }
 
-    fn default(&self, name: &str) -> Option<&Value> {
+    /// What a property receives, or its default value.
+    fn value(&self, name: &str) -> Option<&Value> {
+        if let Some(value) = self.given.get(name) {
+            return Some(value);
+        }
         match &self.component.property(name)?.kind {
             Kind::Value { default, .. } => default.as_ref(),
             _ => None,

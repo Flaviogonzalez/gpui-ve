@@ -142,6 +142,6 @@ fn lacks(node: &Node, state: &str) -> bool {
         })
 }
 
-fn hint(text: impl Into<SharedString>) -> Div {
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
     div().text_color(theme::dim()).child(text.into())
 }

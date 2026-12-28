@@ -32,7 +32,21 @@ The canvas has no end. In it there are components: the view, which has a screen,
 - The size of the screen is saved in the view, as `screen`. It is not a style, so it is not part of the Rust of the view. A view that doesn't say it is shown in one of 1280 × 800.
 - What doesn't fit in the screen is cut, as in a window.
 
-What is around the screen is not part of the view. Each thing is a component of its own, with a name, and `at` says where it is, from the corner of the screen. Its text is light when it doesn't say its color, because the canvas is dark. A view can't use one of these components yet: dragging it into the screen puts there what it is made of, and it stops being apart.
+What is around the screen is not part of the view. Each thing is a component of its own, with a name, and `at` says where it is, from the corner of the screen. Its text is light when it doesn't say its color, because the canvas is dark. The view can have copies of it, as said below. While it has none, dragging it into the screen puts there what it is made of, and it stops being apart.
+
+## Components and their copies
+
+"Make component", in the panel of a `div`, puts it under the screens as a component, and leaves a copy where it was. A copy only says the name of its component and what is different in it, so changing the component changes all of them.
+
+- A component that has copies is dragged into the view as one more, and it stays where it was. "Put a copy in the view" does the same, after what there is, and it is how to make the first copy of something drawn in the canvas. Ctrl+D makes another one like the copy that is selected.
+- A copy is one thing: what is in it can't be selected there. "Go to component" shows where it is changed.
+- What the panel of a copy says is only of that copy, and it wins: its place, its size, its colors and the rest of its style. A `–` means that it is as in the component. What is in it is the same in all the copies, except for some texts.
+- A text of a component can be of each copy: "Of each one", in its panel. Then the panel of a copy has a field for it, and the copies that don't say theirs have the one of the component. It is a property of the component, with a name from its first words. "The same" takes it out, with what the copies said.
+- When a text goes out of its component, or a copy is detached, it is written as it was seen.
+- "Detach" leaves a copy as a `div` like the others. Deleting the component does it with all of its copies, so nothing disappears from the view.
+- A new name is written in all the copies. Two components can't have the same one.
+- A component can have copies of others, but nothing goes in a copy of itself, however deep.
+- A component doesn't know the state of the view. The data that the `div` used for its own style stays in the copy. If something in it uses data, or changes with the state, it can't be made a component, and the panel says why.
 
 ## States
 
@@ -85,6 +99,15 @@ What is created goes in the `div` that was pressed, in the place where something
 
 GPUI can't draw something bigger or smaller than it is, so each length of the styles is multiplied by the zoom before drawing (`style::scale`). The sides of a node are written without it.
 
+## Locks
+
+The padlock of a `div`, in the layers, says whether something else can be put in it. It is also "Children", in its panel. A locked one is closed; an open one is only seen under the pointer.
+
+- What is dropped or drawn on a locked `div` goes in the nearest one around it that is open. If there is none, it can't be dropped there.
+- What is in it can still be changed, put in another order, taken out or deleted.
+- Each `div` has its own: the ones in a locked one can be open.
+- It is saved in the view, as `locked`, and it is not part of the Rust.
+
 ## How it draws
 
 - A `div` is a `div`, with its layout, its place and its style, in that order.
@@ -95,7 +118,7 @@ GPUI can't draw something bigger or smaller than it is, so each length of the st
 
 ## What it doesn't draw yet
 
-- Components of a catalog. The file has no catalog, so a view that uses one is refused.
+- Components that have no body, such as the ones of a catalog that are only known by their code. The ones that have it are drawn, but what is put in their slots is not.
 - Values of the theme.
 
 What is described but can't be drawn, such as a style method that GPUI doesn't have, is written to the terminal and the rest is drawn.

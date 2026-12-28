@@ -82,11 +82,7 @@ pub(super) fn target(
     let area = areas.get(dragged.path);
 
     if let Some(Place::Absolute(place)) = own_place {
-        let container = if document.node(&hit.path)?.element == "div" {
-            hit
-        } else {
-            areas.get(hit.path.split_last()?.1)?
-        };
+        let container = open(document, areas, hit, dragged.path)?;
         let bounds = Bounds::new(pointer - dragged.grabbed, dragged.bounds.size);
         let index = match dragged.path.split_last() {
             Some((index, parent)) if parent == container.path => *index,
@@ -117,6 +113,7 @@ pub(super) fn target(
     } else {
         container(document, areas, hit, pointer)?
     };
+    let container = open(document, areas, container, dragged.path)?;
     let layout = document.node(&container.path)?.layout.as_ref();
     let siblings = siblings(document, areas, &container, dragged.path);
     // In the screen of another state it is not there, so there it can't stay as it is.
@@ -159,6 +156,20 @@ pub(super) fn target(
         screen,
         guide,
     })
+}
+
+/// This one, or the nearest around it where something can be put. What is dragged can stay in the
+/// one where it is.
+fn open(document: &Document, areas: &Areas, area: Area, dragged: &[usize]) -> Option<Area> {
+    let own = dragged.split_last().map(|(_, container)| container);
+    let mut path = &area.path[..];
+    loop {
+        let node = document.node(path)?;
+        if node.takes_more() || node.element == "div" && own == Some(path) {
+            return areas.get(path);
+        }
+        path = path.split_last()?.1;
+    }
 }
 
 /// The `div` under the pointer, or the one it is in when the pointer is at one of its sides.

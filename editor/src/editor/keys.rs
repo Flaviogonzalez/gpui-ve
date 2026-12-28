@@ -51,8 +51,8 @@ impl Editor {
         if let Some(writing) = self.writing.take()
             && !writing.is_whole
         {
-            self.edit(cx, |component, path| {
-                writing.property.write(component, path, &writing.text)
+            self.update(cx, |document| {
+                document.write(writing.property, &writing.text);
             });
         }
         cx.notify();
@@ -127,7 +127,9 @@ impl Editor {
                     let property = writing.property;
                     writing.text = text.clone();
                     writing.is_whole = true;
-                    self.edit(cx, |component, path| property.write(component, path, &text));
+                    self.update(cx, |document| {
+                        document.write(property, &text);
+                    });
                     self.reread(cx);
                 }
             }
@@ -142,11 +144,8 @@ impl Editor {
 
     /// What a field says may not be what was asked for, if it was not a value for it.
     fn reread(&mut self, cx: &mut Context<Self>) {
-        let document = self.document.read(cx);
-        if let (Some(writing), Some((component, path))) =
-            (&mut self.writing, document.selected_in())
-        {
-            let text = writing.property.read(component, path);
+        if let Some(writing) = &mut self.writing {
+            let text = self.document.read(cx).read(writing.property);
             writing.text = text.unwrap_or_default();
         }
     }

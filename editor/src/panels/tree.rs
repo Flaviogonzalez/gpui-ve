@@ -11,7 +11,7 @@ use gpui_ve::{Content, Node};
 
 use crate::canvas::describe;
 use crate::document::{Document, Path};
-use crate::ui::panel_title;
+use crate::ui::{padlock, panel_title};
 use crate::{screen, theme};
 
 pub(crate) fn tree(document: &Document, entity: &Entity<Document>) -> impl IntoElement + use<> {
@@ -86,8 +86,14 @@ impl Tree<'_> {
             let layout = SharedString::from(describe(node.layout.as_ref()));
             row = row.child(div().text_color(detail).child(layout));
         }
+        if self.document.original(node).is_some() {
+            row = row.child(div().text_color(detail).child("copy"));
+        }
         if !is_selected {
             row = row.hover(|style| style.bg(theme::control()));
+        }
+        if node.element == "div" {
+            row = row.child(self.lock(node, &path, is_selected));
         }
         self.push(row, path.clone());
 
@@ -105,6 +111,43 @@ impl Tree<'_> {
             self.states += 1;
             self.children(node, &path, |content| of(content).as_ref() == Some(&name));
             self.states -= 1;
+        }
+    }
+
+    /// Whether something else can be put in it. An open one is only seen under the pointer.
+    fn lock(&self, node: &Node, path: &[usize], is_selected: bool) -> impl IntoElement + use<> {
+        let (document, path) = (self.entity.clone(), path.to_vec());
+        let selector = format!("lock {path:?}");
+        let color = if is_selected || node.locked {
+            theme::text()
+        } else {
+            theme::dim()
+        };
+        let button = div()
+            .debug_selector(move || selector)
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .p_1()
+                    .child(padlock(node.locked, color))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        document.update(cx, |document, cx| {
+                            document.toggle_lock(&path);
+                            cx.notify();
+                        });
+                    }),
+            );
+        if node.locked {
+            button
+        } else {
+            button
+                .opacity(0.)
+                .group_hover("layer", |style| style.opacity(1.))
         }
     }
 
@@ -183,6 +226,7 @@ impl Tree<'_> {
     /// What is in the selected node is seen as part of it.
     fn row(&self, path: &[usize]) -> Div {
         let row = div()
+            .group("layer")
             .h(px(28.))
             .flex_none()
             .flex()

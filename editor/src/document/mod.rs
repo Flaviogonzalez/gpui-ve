@@ -1,15 +1,15 @@
 //! What is being edited. It doesn't know how it is shown.
 
+mod copies;
 mod states;
 
 use std::path::{Path as FilePath, PathBuf};
 use std::{fs, io};
 
-use gpui_ve::{
-    Catalog, Component, Content, Destination, Direction, Layout, Length, Node, Place, Spot,
-};
+use gpui_ve::{Catalog, Component, Content, Destination, Length, Node, Place, Spot};
 
 use crate::property::Property;
+use copies::{component, copy, forget_texts};
 use states::{Code, settle};
 
 pub use states::ViewState;
@@ -162,16 +162,26 @@ impl Document {
         };
         self.change(|catalog| {
             let (index, path) = selected.split_first()?;
-            change(catalog.components.get_mut(*index)?, path)?;
+            let component = catalog.components.get_mut(*index)?;
+            let old = component.name.clone();
+            change(component, path)?;
+            let new = component.name.clone();
+            if new != old {
+                catalog.rename(&old, &new);
+            }
             Some(Some(selected))
         })
     }
 
     /// Moves a node or a text and selects it. In the canvas, its place is from the corner of the
-    /// view. Nothing changes when it can't go there.
+    /// view. A component that has copies stays in the canvas, and what goes in is one more. Nothing
+    /// changes when it can't go there.
     pub fn move_node(&mut self, from: &[usize], mut to: Destination) -> bool {
         let state = self.state_name();
         let is_reordered = from.split_last().is_some_and(|it| it.1 == to.container);
+        if !is_reordered && self.is_locked(&to.container) {
+            return false;
+        }
         self.change(|catalog| {
             let (&root, inner) = from.split_first()?;
             if to.container.first() == Some(&root) {
@@ -183,6 +193,11 @@ impl Document {
             if inner.is_empty() && to.container.is_empty() {
                 catalog.components.get_mut(root)?.at = Some(spot(&to)?);
                 return Some(Some(vec![root]));
+            }
+            let used = catalog.components.get(root).filter(|_| inner.is_empty());
+            let used = used.filter(|used| root != 0 && catalog.uses(&used.name) > 0);
+            if let Some(content) = used.map(copy) {
+                return put(catalog, content, to, state.as_deref()).map(Some);
             }
             let content = take(catalog, from)?;
             // The ones after a component that is not there any more are one position before.
@@ -196,24 +211,12 @@ impl Document {
     /// Takes something out to the canvas. What had its size from its container keeps the one it
     /// has now.
     pub fn take_out(&mut self, from: &[usize], to: Destination, size: [f32; 2]) -> bool {
-        let is_hugging = from.split_last().is_some_and(|(_, container)| {
-            matches!(
-                self.node(container).and_then(|node| node.layout.as_ref()),
-                Some(Layout::Flex(flex))
-                    if matches!(flex.direction, Direction::Row | Direction::RowReverse)
-            )
-        });
+        let is_hugging = self.is_hugging(from);
+        let whole = self.node(from).map(|node| self.whole(node));
         self.change(|catalog| {
             let mut content = take(catalog, from)?;
             if let Content::Node(node) = &mut content {
-                let sides = [(Property::Width, !is_hugging), (Property::Height, false)];
-                for ((property, is_filled), now) in sides.into_iter().zip(size) {
-                    let said = property.read_node(node);
-                    let is_auto = matches!(said.as_deref(), None | Some("auto"));
-                    if is_auto && is_filled || said.is_some_and(|said| said.ends_with('%')) {
-                        property.write_node(node, &now.ceil().to_string())?;
-                    }
-                }
+                keep_size(node, &whole?, is_hugging, size)?;
             }
             put(catalog, content, to, None).map(Some)
         })
@@ -221,16 +224,24 @@ impl Document {
 
     /// Adds something new and selects it.
     pub fn insert(&mut self, content: Content, to: Destination) -> bool {
+        if self.is_locked(&to.container) {
+            return false;
+        }
         let state = self.state_name();
         self.change(|catalog| put(catalog, content, to, state.as_deref()).map(Some))
     }
 
-    /// Takes out what is selected. The view can't be.
+    /// Takes out what is selected. The view can't be. The copies of a component stay as they are,
+    /// each one on its own.
     pub fn delete(&mut self) -> bool {
         let Some(selected) = self.selected.clone().filter(|path| path[..] != [0]) else {
             return false;
         };
         self.change(|catalog| {
+            if let [root] = selected[..] {
+                let name = catalog.components.get(root)?.name.clone();
+                catalog.detach_all(&name)?;
+            }
             take(catalog, &selected)?;
             let container = &selected[..selected.len() - 1];
             Some((!container.is_empty()).then(|| container.to_vec()))
@@ -242,6 +253,9 @@ impl Document {
         let Some(selected) = self.selected.clone().filter(|path| path[..] != [0]) else {
             return false;
         };
+        if self.is_locked(&selected[..selected.len() - 1]) {
+            return false;
+        }
         self.change(|catalog| {
             let (index, container) = selected.split_last()?;
             if container.is_empty() {
@@ -295,6 +309,7 @@ impl Document {
         let Some(selected) = change(&mut catalog) else {
             return false;
         };
+        forget_texts(&self.catalog, &mut catalog);
         if written(&catalog) == written(&self.catalog) {
             return true;
         }
@@ -363,15 +378,27 @@ fn written(catalog: &Catalog) -> String {
     json + "\n"
 }
 
-/// Out of its container, or out of the canvas with its whole component. The view stays.
+/// Out of its container, or out of the canvas with its whole component. The view stays. It says
+/// its own texts, because where it goes there are not the same properties.
 fn take(catalog: &mut Catalog, path: &[usize]) -> Option<Content> {
     match path {
         [] | [0] => None,
         [root] if *root < catalog.components.len() => {
-            let body = catalog.components.remove(*root).body?;
+            let component = catalog.components.remove(*root);
+            let mut body = component.body.clone()?;
+            component.settle(&mut body, &Default::default());
             Some(Content::Node(Box::new(body)))
         }
-        [root, inner @ ..] => catalog.components.get_mut(*root)?.remove(inner),
+        [root, inner @ ..] => {
+            let component = catalog.components.get_mut(*root)?;
+            let mut content = component.remove(inner)?;
+            // What asks for something else is refused when all is checked.
+            match &mut content {
+                Content::Node(node) => component.settle(node, &Default::default()),
+                content => component.settle_content(content, &Default::default()),
+            };
+            Some(content)
+        }
     }
 }
 
@@ -387,7 +414,7 @@ fn put(
         let path = catalog.components.get_mut(root)?.insert(content, to)?;
         return settle(catalog, [vec![root], path].concat(), state, false);
     }
-    let at = Some(spot(&to)?);
+    let at = spot(&to)?;
     let (name, mut body) = match content {
         Content::Node(node) => ("Frame", *node),
         // A component is made of elements.
@@ -404,18 +431,30 @@ fn put(
     };
     body.place = None;
     body.set_state(None);
-    catalog.components.push(Component {
-        name: free_name(catalog, name),
-        description: String::new(),
-        properties: Vec::new(),
-        screen: None,
-        at,
-        states: None,
-        commands: Vec::new(),
-        code: None,
-        body: Some(body),
-    });
+    let name = free_name(catalog, name);
+    catalog.components.push(component(name, at, body));
     Some(vec![catalog.components.len() - 1])
+}
+
+/// Out of its container, a node keeps the size it had from it. `whole` says all of its style.
+/// Returns the sides that had to be written.
+fn keep_size(
+    node: &mut Node,
+    whole: &Node,
+    is_hugging: bool,
+    size: [f32; 2],
+) -> Option<Vec<Property>> {
+    let sides = [(Property::Width, !is_hugging), (Property::Height, false)];
+    let mut written = Vec::new();
+    for ((property, is_filled), now) in sides.into_iter().zip(size) {
+        let said = property.read_node(whole);
+        let is_auto = matches!(said.as_deref(), None | Some("auto"));
+        if is_auto && is_filled || said.is_some_and(|said| said.ends_with('%')) {
+            property.write_node(node, &now.ceil().to_string())?;
+            written.push(property);
+        }
+    }
+    Some(written)
 }
 
 /// The place of something in the canvas.

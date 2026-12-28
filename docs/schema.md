@@ -104,7 +104,7 @@ What is not here is where an element ends up. That depends on the window, on its
 
 ## How it is checked
 
-`Catalog::check` finds names that lead nowhere: a property with no code, an option that doesn't exist, a hole in a template that nothing fills. It also finds a length in a unit that the method doesn't take, and a cell that is not in a grid or doesn't fit in it.
+`Catalog::check` finds names that lead nowhere: a property with no code, an option that doesn't exist, a hole in a template that nothing fills. It also finds a length in a unit that the method doesn't take, a cell that is not in a grid or doesn't fit in it, and a component that is made of itself.
 
 It can't tell whether the Rust in the templates is true. For that, `examples/sample.rs` writes a view with every property, option, event, slot and command, which has to compile against the real crates. It did on 2026-12-27, with gpui-kit 1.1.0 and the commit of gpui-catalog in its description. This is done by hand: no test runs it yet.
 

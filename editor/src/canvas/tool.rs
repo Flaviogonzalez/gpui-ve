@@ -83,7 +83,7 @@ impl Drawn {
                 let mut container = areas.at(self.from).map_or(vec![0], |area| area.path);
                 while document
                     .node(&container)
-                    .is_some_and(|node| node.element != "div")
+                    .is_some_and(|node| !node.takes_more())
                 {
                     container.pop();
                 }

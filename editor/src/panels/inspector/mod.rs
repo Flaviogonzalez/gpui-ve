@@ -1,5 +1,6 @@
 //! What the selected node says, in sections, and how to change it.
 
+mod copies;
 mod data;
 mod layout;
 mod position;
@@ -16,6 +17,7 @@ use crate::canvas::notes;
 use crate::data::visible;
 use crate::document::Document;
 use crate::editor::Editor;
+use crate::panels::controls::field;
 use crate::property::Property;
 use crate::ui::{panel_title, row, section};
 use crate::{screen, theme};
@@ -43,6 +45,9 @@ pub(crate) fn inspector(editor: &Editor, cx: &Context<Editor>) -> impl IntoEleme
             if is_view {
                 sections.push(states::source(document, editor, cx));
             }
+            if !is_view {
+                sections.extend(copies::copies(node, document, editor, cx));
+            }
             sections.extend(states::node(node, document, cx));
             if is_view || node.by_state {
                 sections.extend(states::state(document, editor, cx));
@@ -51,7 +56,8 @@ pub(crate) fn inspector(editor: &Editor, cx: &Context<Editor>) -> impl IntoEleme
             (title, sections)
         }
         (Some((component, path)), None) => {
-            ("Text".into(), of_text(component.content(path), editor, cx))
+            let sections = of_text(component.content(path), document, editor, cx);
+            ("Text".into(), sections)
         }
         _ => ("View".into(), of_view(document)),
     };
@@ -81,7 +87,7 @@ fn of_view(document: &Document) -> Vec<Div> {
         let names = names.map(|property| SharedString::from(property.name.clone()));
         sections.push(section("Properties").children(names));
     }
-    let notes: Vec<_> = document.components().iter().flat_map(notes).collect();
+    let notes = notes(document.components());
     if !notes.is_empty() {
         let notes = notes.into_iter().map(SharedString::from);
         sections.push(section("Not drawn as it is").children(notes));
@@ -101,19 +107,34 @@ fn looks(node: &Node, is_view: bool, editor: &Editor, cx: &Context<Editor>) -> V
     sections
 }
 
-fn of_text(content: Option<&Content>, editor: &Editor, cx: &Context<Editor>) -> Vec<Div> {
+fn of_text(
+    content: Option<&Content>,
+    document: &Document,
+    editor: &Editor,
+    cx: &Context<Editor>,
+) -> Vec<Div> {
     let hint = |text: String| {
         div()
             .text_color(theme::dim())
             .child(SharedString::from(text))
     };
     let what = match content {
-        Some(Content::Property(name)) => hint(format!("It is the property `{name}` of the view.")),
+        // Data can only be given to what is always the same.
+        Some(Content::Property(_)) => row("Says").child(field(Property::Text, "", editor, cx)),
         Some(Content::Slot(name)) => hint(format!("It is what is put in `{name}`.")),
         _ => data::property("Says", Property::Text, "", editor, cx),
     };
     let style = hint("Its size and its color are of the element it is in.".into());
-    vec![section("Text").child(what).child(style)]
+    let mut sections = vec![section("Text").child(what).child(style)];
+    match content {
+        Some(Content::Property(name)) if document.selected().is_some_and(|it| it[0] == 0) => {
+            let text = format!("It is what the property `{name}` says when it is not given.");
+            sections.push(section("Property").child(hint(text)));
+        }
+        Some(content) => sections.extend(copies::text(content, document, cx)),
+        None => {}
+    }
+    sections
 }
 
 /// What can't be changed here yet, so that nothing the node says is hidden.

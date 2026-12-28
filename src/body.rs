@@ -21,6 +21,10 @@ pub struct Node {
     /// of all. Only for a `div`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_state: bool,
+    /// Nothing else can be put in it while it is edited. What is in it can still be changed, and
+    /// each `div` in it says its own. It is not part of the Rust.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
     /// The properties of the component. `div` has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, Input>,

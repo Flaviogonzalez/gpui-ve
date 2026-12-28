@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         }
     };
     let title = document.component().name.clone();
-    for note in document.components().iter().flat_map(notes) {
+    for note in notes(document.components()) {
         eprintln!("{path}: {note}");
     }
 

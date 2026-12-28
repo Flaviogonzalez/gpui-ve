@@ -103,6 +103,7 @@ impl Press {
                 },
                 to,
             )
+            .filter(|target| document.fits(path, &target.to.container))
         });
     }
 

@@ -54,6 +54,56 @@ impl Choice {
     }
 }
 
+/// What does something at once, which is not only a change to the selected node.
+pub(super) fn button(
+    name: &'static str,
+    act: fn(&mut Editor, &mut Context<Editor>),
+    cx: &Context<Editor>,
+) -> impl IntoElement + use<> {
+    control()
+        .debug_selector(move || name.to_owned())
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::control_on()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |editor, _, _, cx| act(editor, cx)),
+        )
+        .child(name)
+}
+
+/// Two options that are not only a change to the selected node: whether it is so or not.
+pub(super) fn switch(
+    names: [&'static str; 2],
+    is_on: bool,
+    act: fn(&mut Editor, bool, &mut Context<Editor>),
+    cx: &Context<Editor>,
+) -> impl IntoElement + use<> {
+    let options = names.into_iter().zip([false, true]).map(|(name, value)| {
+        let option = div()
+            .debug_selector(move || name.to_owned())
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |editor, _, _, cx| act(editor, value, cx)),
+            )
+            .child(name);
+        if value == is_on {
+            option.bg(theme::control_on())
+        } else {
+            option.text_color(theme::dim())
+        }
+    });
+    control().p(px(2.)).children(options.collect::<Vec<_>>())
+}
+
 /// A few options, all in sight.
 pub(super) fn options<const N: usize>(
     choices: [Choice; N],
@@ -150,8 +200,9 @@ pub(super) fn field(
     editor: &Editor,
     cx: &Context<Editor>,
 ) -> impl IntoElement + use<> {
-    let selected = editor.document().read(cx).selected_in();
-    let value = selected.and_then(|(component, path)| property.read(component, path));
+    let document = editor.document().read(cx);
+    let value = document.read(property);
+    let inherited = document.inherited(property).unwrap_or("–".into());
     let swatch = value.as_deref().filter(|_| property.is_color());
     let swatch = swatch.and_then(parse_color).map(|color: Color| {
         div()
@@ -162,7 +213,8 @@ pub(super) fn field(
             .border_color(theme::control_on())
             .bg(rgba(color.0))
     });
-    let clear = (property.is_color() && value.is_some()).then(|| {
+    let can_clear = property.is_color() || matches!(property, Property::TextOfCopy(_));
+    let clear = (can_clear && value.is_some()).then(|| {
         div()
             .flex_none()
             .text_color(theme::dim())
@@ -172,7 +224,7 @@ pub(super) fn field(
                 MouseButton::Left,
                 cx.listener(move |editor, _, _, cx| {
                     cx.stop_propagation();
-                    editor.edit(cx, |component, path| property.write(component, path, ""));
+                    editor.clear(property, cx);
                 }),
             )
     });
@@ -193,7 +245,10 @@ pub(super) fn field(
                 .into_any_element()
         }
         (None, Some(value)) => SharedString::from(value.clone()).into_any_element(),
-        (None, None) => div().text_color(theme::dim()).child("–").into_any_element(),
+        (None, None) => div()
+            .text_color(theme::dim())
+            .child(SharedString::from(inherited))
+            .into_any_element(),
     };
     let field = control()
         .debug_selector(move || format!("{property:?} field"))

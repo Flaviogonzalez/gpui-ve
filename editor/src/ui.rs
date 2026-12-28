@@ -1,6 +1,6 @@
 //! What the panels are built with. It knows nothing about the document.
 
-use gpui::{Div, FontWeight, ParentElement, SharedString, Styled, div, px};
+use gpui::{Div, FontWeight, ParentElement, Rgba, SharedString, Styled, div, px};
 
 use crate::theme;
 
@@ -23,6 +23,27 @@ pub(crate) fn panel_title(title: impl Into<SharedString>) -> Div {
                 .bg(theme::control())
                 .child(title.into()),
         )
+}
+
+/// A padlock, which is open or closed.
+pub(crate) fn padlock(is_closed: bool, color: Rgba) -> Div {
+    let shackle = div()
+        .absolute()
+        .top_0()
+        .left(px(if is_closed { 2. } else { 5. }))
+        .w(px(6.))
+        .h(px(7.))
+        .rounded_t(px(3.))
+        .border_1()
+        .border_color(color);
+    let body = div().absolute().bottom_0().left_0().w(px(10.)).h(px(7.));
+    div()
+        .relative()
+        .flex_none()
+        .w(px(12.))
+        .h(px(12.))
+        .child(shackle)
+        .child(body.rounded(px(1.5)).bg(color))
 }
 
 /// Rows with a title over them.

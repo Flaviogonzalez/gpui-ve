@@ -50,7 +50,11 @@ fn in_view(path: &[usize]) -> Vec<usize> {
 /// `[x, y, width, height]` of each node, by its path. It goes through the same way as a user:
 /// selecting must not move anything, so it is measured with a node selected.
 fn positions(view: Component, paths: &[&[usize]], cx: &mut TestAppContext) -> Vec<[f32; 4]> {
-    assert!(notes(&view).is_empty(), "{:?}", notes(&view));
+    assert!(
+        notes(std::slice::from_ref(&view)).is_empty(),
+        "{:?}",
+        notes(std::slice::from_ref(&view))
+    );
     let document = cx.new(|_| Document::new(view));
     let (view, cx) = cx.add_window_view(|_, cx| Canvas::new(document, cx));
     cx.simulate_resize(size(px(800.), px(600.)));
@@ -172,7 +176,7 @@ fn what_is_not_drawn_is_said() {
         "style": [{ "apply": ["font_bold", { "bg": { "theme": "color.primary" } }] }],
         "slots": { "children": [{ "node": { "element": "Button" } }] },
     });
-    let notes: Vec<_> = notes(&view(json!([]), body)).into_iter().collect();
+    let notes: Vec<_> = notes(&[view(json!([]), body)]).into_iter().collect();
     assert_eq!(
         notes,
         [
@@ -187,7 +191,7 @@ fn what_is_not_drawn_is_said() {
 fn the_view_of_the_repository_is_drawn_whole() {
     let json = include_str!("../../views/profile.json");
     let view: Component = serde_json::from_str(json).unwrap();
-    assert!(notes(&view).is_empty());
+    assert!(notes(std::slice::from_ref(&view)).is_empty());
 }
 
 /// The path of what a click selects, and how its container is described.

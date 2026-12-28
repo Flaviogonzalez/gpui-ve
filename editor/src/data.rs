@@ -112,21 +112,46 @@ pub(crate) fn in_style(node: &Node, method: &str) -> Option<String> {
     }
 }
 
+/// Takes from a node the style that depends on data.
+pub(crate) fn take(node: &mut Node) -> Vec<StyleRule> {
+    let is_data = |method: &Method| {
+        let mut calls = method.calls().into_iter();
+        calls.any(|(_, value)| matches!(value, Some(StyleValue::Data(_))))
+    };
+    let mut taken = Vec::new();
+    for rule in std::mem::take(&mut node.style) {
+        let has_data = rule.conditions.iter().any(|it| data_in(it).is_some());
+        let (with, without) = rule
+            .apply
+            .into_iter()
+            .partition(|it| has_data || is_data(it));
+        for (apply, rules) in [(with, &mut taken), (without, &mut node.style)] {
+            let apply: Vec<_> = apply;
+            if !apply.is_empty() {
+                let conditions = rule.conditions.clone();
+                rules.push(StyleRule { conditions, apply });
+            }
+        }
+    }
+    taken
+}
+
+/// The data that a condition asks for.
+fn data_in(condition: &Condition) -> Option<&str> {
+    match condition {
+        Condition::Data(data) => Some(data),
+        Condition::Not(other) => data_in(other),
+        _ => None,
+    }
+}
+
 /// All the data that a node uses for itself, and as what.
 pub(crate) fn used(node: &Node) -> Vec<(String, DataType)> {
     let rules = node.style.iter();
     let conditions = rules.clone().flat_map(|rule| &rule.conditions);
     let conditions = node.conditions.iter().chain(conditions);
-    let conditions = conditions.filter_map(|condition| {
-        let mut condition = condition;
-        while let Condition::Not(other) = condition {
-            condition = other;
-        }
-        match condition {
-            Condition::Data(data) => Some((data.clone(), DataType::Bool)),
-            _ => None,
-        }
-    });
+    let conditions = conditions.filter_map(data_in);
+    let conditions = conditions.map(|data| (data.to_owned(), DataType::Bool));
     let calls = rules.flat_map(|rule| &rule.apply).flat_map(Method::calls);
     let styles = calls.filter_map(|(name, value)| match value? {
         StyleValue::Data(data) => Some((data.data.clone(), style::data_type(name)?)),

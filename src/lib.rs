@@ -13,6 +13,7 @@ mod check;
 mod code;
 mod color;
 mod contract;
+mod copies;
 mod edit;
 mod layout;
 mod measure;

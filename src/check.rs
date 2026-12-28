@@ -42,6 +42,12 @@ impl Catalog {
             {
                 report("there is another component with this name".into());
             }
+            if component.name == "div" {
+                report("`div` is the one of GPUI".into());
+            }
+            if self.is_made_of(&component.name, &component.name) {
+                report("it is made of itself, so it has no end".into());
+            }
             check_contract(component, false, &mut report);
             if component
                 .screen
@@ -420,6 +426,9 @@ fn check_node(
         }
     }
     check_layout(node, container, report);
+    if node.locked && element != "div" {
+        report(format!("`{element}` is locked, and only a `div` can be"));
+    }
 
     for (name, input) in &node.properties {
         let Some(target) = used.and_then(|used| used.property(name)) else {

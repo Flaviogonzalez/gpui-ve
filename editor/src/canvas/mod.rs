@@ -207,6 +207,35 @@ impl Canvas {
         Some([size.width, size.height].map(|side| f32::from(side) / zoom))
     }
 
+    /// Under all that there is in the canvas.
+    pub(crate) fn free_spot(&self, cx: &App) -> Spot {
+        let document = self.document.read(cx);
+        let bottoms = shown(document).into_iter().map(|shown| {
+            let height = match shown.size {
+                Some(screen) => f32::from(screen.height),
+                None => self.size(&[shown.root], cx).map_or(0., |size| size[1]),
+            };
+            shown.at.y + height.ceil() as i32
+        });
+        Spot {
+            x: document.component().at.unwrap_or_default().x,
+            // Its name is over it, and it doesn't get smaller with the zoom.
+            y: bottoms.max().unwrap_or_default() + 2 * GAP,
+        }
+    }
+
+    /// Moves the canvas when a node can't be seen, so that it is in the middle.
+    pub(crate) fn reveal(&mut self, path: &[usize], cx: &mut Context<Self>) {
+        let canvas = self.bounds.get();
+        if let Some(area) = self.area(path, cx)
+            && let Some(look) = &mut self.look
+            && !area.bounds.intersects(&canvas)
+        {
+            look.corner += canvas.center() - area.bounds.center();
+        }
+        cx.notify();
+    }
+
     /// The absolute place that leaves a node where it is now.
     pub(crate) fn absolute(&self, path: &[usize], cx: &App) -> Option<Place> {
         let area = self.area(path, cx)?;
@@ -434,6 +463,7 @@ impl Canvas {
     /// The view in its screen, or a component that is around it.
     fn component(
         &self,
+        components: &[Component],
         shown: &Shown,
         lost: &[(Path, String)],
         look: Look,
@@ -459,6 +489,7 @@ impl Canvas {
             None => place.text_color(theme::text()),
         };
         place.children(draw::draw(
+            components,
             shown,
             lost,
             &self.areas.on(shown.screen),
@@ -559,11 +590,12 @@ impl Render for Canvas {
             None => stage,
             Some(look) => {
                 let mut stage = stage;
-                let lost = self.document.read(cx).lost_data();
-                for shown in shown(self.document.read(cx)) {
+                let document = self.document.read(cx);
+                let lost = document.lost_data();
+                for shown in shown(document) {
                     stage = stage
                         .child(self.title(&shown, look, cx))
-                        .child(self.component(&shown, &lost, look));
+                        .child(self.component(document.components(), &shown, &lost, look));
                 }
                 stage.child(self.marks(cx)).child(self.zoom_bar(look, cx))
             }

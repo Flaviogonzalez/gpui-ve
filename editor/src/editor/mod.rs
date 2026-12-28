@@ -46,9 +46,7 @@ impl Editor {
         })
         .detach();
         cx.subscribe(&canvas, |editor, _, _: &WriteText, cx| {
-            let document = editor.document.read(cx);
-            let text = document.selected_in();
-            if let Some(text) = text.and_then(|(it, path)| Property::Text.read(it, path)) {
+            if let Some(text) = editor.document.read(cx).read(Property::Text) {
                 editor.write(Property::Text, text, cx);
             }
         })
@@ -127,6 +125,51 @@ impl Editor {
     pub(crate) fn use_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
         self.canvas
             .update(cx, |canvas, cx| canvas.use_tool(tool, cx));
+    }
+
+    /// Makes a component of the selected `div`, under all that there is.
+    pub(crate) fn make_component(&mut self, cx: &mut Context<Self>) {
+        let at = self.canvas.read(cx).free_spot(cx);
+        if let Some(size) = self.size(cx) {
+            self.update(cx, |document| {
+                document.make_component(at, size);
+            });
+        }
+    }
+
+    pub(crate) fn use_component(&mut self, cx: &mut Context<Self>) {
+        self.update(cx, |document| {
+            document.use_component();
+        });
+    }
+
+    pub(crate) fn detach(&mut self, cx: &mut Context<Self>) {
+        self.update(cx, |document| {
+            document.detach();
+        });
+    }
+
+    /// Goes to the component that the selected node is a copy of.
+    pub(crate) fn show_original(&mut self, cx: &mut Context<Self>) {
+        self.update(cx, Document::select_original);
+        let selected = self.document.read(cx).selected().map(<[usize]>::to_vec);
+        if let Some(path) = selected {
+            self.canvas
+                .update(cx, |canvas, cx| canvas.reveal(&path, cx));
+        }
+    }
+
+    /// Changes one of the texts of the selected copy to the one of its component.
+    pub(crate) fn clear(&mut self, property: Property, cx: &mut Context<Self>) {
+        self.update(cx, |document| {
+            document.write(property, "");
+        });
+    }
+
+    pub(crate) fn set_text_of_copy(&mut self, is_of_copy: bool, cx: &mut Context<Self>) {
+        self.update(cx, |document| {
+            document.set_text_of_copy(is_of_copy);
+        });
     }
 
     fn update(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Document)) {
