@@ -22,6 +22,7 @@ These decisions are under everything else.
 - **A `&mut` is a place**, which is read and written where it is: a name, a field, one of a list, a key of a map or what a `Some` has. The other references are the value itself, because nothing can change while they are there. What is `Copy` is another one when it goes somewhere else, and an `Rc` is the same one.
 - **An iterator is lazy.** It is asked for one value at a time, so one that doesn't end can be followed, and what a closure does happens when it would.
 - **The type that is waited for goes down.** `parse`, `collect`, `into`, `sum` and `Default::default()` do one thing or another by the type that they are asked for. That comes from a `let`, a field, what a function gives or a `::<T>`. When a `let` doesn't say it, the rest of its block is read until something does: a field it goes to, an argument, what is returned, a comparison (`src/run/later.rs`). It is not an inference: it takes the first place that says it, and doesn't put together what several say.
+- **Who has each thing is counted.** When nobody has a value any more, its `drop` is followed: at the end of the statement, or of the block, with the last name first (`src/run/gone.rs`). For that, a name whose value goes somewhere else stops having it. It is only done when the code has an `impl Drop` or asks how many there are of an `Rc`, because in the rest nobody would notice.
 
 The compiler is the judge of all this. The files of `src/run/cases/` are Rust that has nothing to do with an interface, and each one gives some lines. `cargo test` compiles them and also follows them, and the lines have to be the same.
 
@@ -42,9 +43,9 @@ It gives a body for the 53 components of gpui-catalog that are read, tried on 20
 - **Images.**
 - **Shadows** that are a list of `BoxShadow`, as the ones of a theme. The schema can't write them.
 - What depends on the clock or on what a crate that is not read does, such as the days of a `Calendar`.
-- What a `Drop` does.
+- What a `Drop` does in the middle of a statement, which is followed when the statement ends.
 - **What `parse()` gives when its type is not written there** and the text is not a number. `text.parse::<Tree>()` is followed.
 
-The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same. So does a cloth that is woven by multiplying matrices whose sizes are `const` generics.
+The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same. So does a cloth that is woven by multiplying matrices whose sizes are `const` generics, and a flame graph whose bars are written by the `Drop` of its guards.
 
 The example says for each component what was left out. With a name, it writes its body: `cargo run --example draw -- ../gpui-catalog Button variant=outline`.

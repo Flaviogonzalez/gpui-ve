@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
 };
 
-use syn::{Expr, ImplItem, Item, ItemStruct, TraitItem, Type};
+use syn::{Expr, ImplItem, Item, ItemStruct, TraitItem, Type, visit::Visit};
 
 use super::{
     plain::is_here,
@@ -24,6 +24,8 @@ pub struct Index<'a> {
     values: BTreeMap<(String, String), Constant<'a>>,
     /// The traits that are for everything that has some others.
     blanket: BTreeMap<String, Vec<BTreeSet<String>>>,
+    /// Whether something of the code depends on who has each thing and until when.
+    pub counts: bool,
 }
 
 /// Where it is, its type and what it is worth.
@@ -60,9 +62,12 @@ impl<'a> Index<'a> {
             traits: BTreeMap::new(),
             values: BTreeMap::new(),
             blanket: BTreeMap::new(),
+            counts: false,
         };
+        let mut counts = Counts(false);
         for (module, content) in &source.modules {
             for item in &content.items {
+                counts.visit_item(item);
                 match item {
                     Item::Impl(block) if is_here(&block.attrs) => index.add(module, block),
                     Item::Trait(item) => {
@@ -106,6 +111,7 @@ impl<'a> Index<'a> {
                 }
             }
         }
+        index.counts = counts.0;
         index
     }
 
@@ -266,6 +272,30 @@ impl<'a> Index<'a> {
             Item::Struct(item) if item.ident == name.last()? => Some(item),
             _ => None,
         })
+    }
+}
+
+/// Looks for what depends on when each thing is let go.
+struct Counts(bool);
+
+impl<'ast> Visit<'ast> for Counts {
+    fn visit_item_impl(&mut self, it: &'ast syn::ItemImpl) {
+        let of = it.trait_.as_ref();
+        self.0 |= of.is_some_and(|(_, path, _)| path.is_ident("Drop"));
+        syn::visit::visit_item_impl(self, it);
+    }
+
+    fn visit_path(&mut self, it: &'ast syn::Path) {
+        let names = [
+            "strong_count",
+            "weak_count",
+            "try_unwrap",
+            "make_mut",
+            "Weak",
+        ];
+        let mut segments = it.segments.iter();
+        self.0 |= segments.any(|it| names.iter().any(|name| it.ident == name));
+        syn::visit::visit_path(self, it);
     }
 }
 

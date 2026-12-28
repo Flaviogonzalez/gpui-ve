@@ -58,5 +58,14 @@ pub fn lines() -> Vec<String> {
         format!("{:?} {:?}", [[1, 2], [3, 4]].concat(), vec![Some(1), None, Some(3)].into_iter().flatten().count()),
         format!("{:?}", [1, 5, 2].iter().is_sorted()),
         format!("{:?} {:?}", (0..6).size_hint(), "a,b".split(',').map(str::to_owned).collect::<Vec<String>>()),
+        {
+            let none: [u8; 0] = [];
+            let stop = none.iter().try_fold(0, |all, it| {
+                if *it > 3 { std::ops::ControlFlow::Break(*it) } else { std::ops::ControlFlow::Continue(all + 1) }
+            });
+            let checked = none.iter().try_fold(7u8, |all, it| all.checked_add(*it));
+            let each = none.iter().try_for_each(|it| if *it == 0 { Err("zero") } else { Ok(()) });
+            format!("{stop:?} {checked:?} {each:?}")
+        },
     ]
 }

@@ -7,10 +7,11 @@ use syn::{Expr, FnArg, Item, PathArguments, ReturnType, Type};
 use super::{
     eval::{Exit, Machine, Result, bare, is_loose, is_place, literal, member},
     generic::{self, Open, open_names, tell},
-    index::{Constant, bare as bare_type},
+    gone::takes_it,
+    index::{Constant, bare as bare_type, path_of},
     native,
     ty::{ANY, ARRAY, CALL, EACH, Float, SLICE, TUPLE, Ty, Whole},
-    value::{At, Fields, Function, Generics, Kind, Shared, Value, Values, Variant, shared},
+    value::{At, Fields, Function, Generics, Gone, Kind, Shared, Value, Values, Variant, shared},
 };
 use crate::read::source::{Name, segments};
 
@@ -438,7 +439,7 @@ impl<'a> Machine<'a> {
         };
         match (is_empty, variant) {
             (true, Some(name)) => self.variant(ty, name, Vec::new()),
-            (true, None) => Value::structure(ty, Vec::new()),
+            (true, None) => self.watched(Value::structure(ty, Vec::new())),
             (false, variant) => Value::Maker(Rc::new((ty, variant))),
         }
     }
@@ -446,12 +447,13 @@ impl<'a> Machine<'a> {
     fn variant(&self, ty: Ty, name: String, fields: Fields<'a>) -> Value<'a> {
         let item = self.index.source.enumeration(&ty.name);
         let mut variants = item.iter().flat_map(|item| &item.variants);
-        Value::Variant(Rc::new(Variant {
+        self.watched(Value::Variant(Rc::new(Variant {
             index: variants.position(|it| it.ident == name).unwrap_or(0),
             ty,
             name,
             fields,
-        }))
+            gone: Gone::new(),
+        })))
     }
 
     /// The same, but `Trait::name` is of who is waited for.
@@ -511,6 +513,20 @@ impl<'a> Machine<'a> {
             }
         };
         !ty.is_any() && ty.args.len() >= count && ty.args.iter().all(|it| self.is_whole(it))
+    }
+
+    /// What `Table` is in `Table::default()`, when the code calls so something of another crate.
+    fn alias(&mut self, it: &'a syn::ExprPath, at: &At<'a>) -> Option<Ty> {
+        let names = segments(&it.path);
+        let (_, before) = names.split_last()?;
+        let name = self.index.source.resolve(at.module, before)?;
+        let (last, home) = name.split_last()?;
+        let ty = self.index.source.item(&name, |item| match item {
+            Item::Type(it) if it.ident == *last && it.generics.params.is_empty() => Some(&*it.ty),
+            _ => None,
+        })?;
+        let (home, _) = self.index.source.modules.get_key_value(home)?;
+        Some(self.ty(ty, &At::new(home, None)))
     }
 
     /// The type before the last name of `Self::Output::default`.
@@ -625,7 +641,7 @@ impl<'a> Machine<'a> {
                 self.learn(&mut ty, variant.as_deref(), &fields);
                 Ok(match variant {
                     Some(name) => self.variant(ty, name, fields),
-                    None => Value::structure(ty, fields),
+                    None => self.watched(Value::structure(ty, fields)),
                 })
             }
             Target::Constant(constant) => {
@@ -642,6 +658,11 @@ impl<'a> Machine<'a> {
                 {
                     *slot.borrow_mut() = Value::Unknown;
                     return Ok(Value::Unit);
+                }
+                if let (Some("default"), true) = (last, it.args.is_empty())
+                    && let Some(ty) = self.alias(called, at)
+                {
+                    return self.default_of(&ty);
                 }
                 if let Some("format") = last
                     && path.len() == 1
@@ -834,10 +855,14 @@ impl<'a> Machine<'a> {
         // What is behind it can have the method too.
         let mut there = read.clone();
         let mut is_behind = false;
+        let mut counted = None;
         let mut found = self.own_function(&there, &name);
         while found.is_none() {
             there = match &there {
-                Value::Counted(value) => (**value).clone(),
+                Value::Counted(value) => {
+                    counted = Some(there.clone());
+                    (**value).clone()
+                }
                 Value::Struct(_) if !native::is_of_all(&name) => {
                     let Some(inside) = self.derefs(&there, "deref")? else {
                         break;
@@ -870,7 +895,9 @@ impl<'a> Machine<'a> {
             let this = function.sig.receiver();
             let changes = this.is_some_and(|it| it.reference.is_some() && it.mutability.is_some());
             let this = if !changes {
-                self.moved(&there.read())
+                let this = self.moved(&there.read());
+                drop((there, receiver));
+                this
             } else if matches!(there, Value::Place(_)) {
                 there
             } else if matches!(receiver, Value::Place(_)) {
@@ -883,9 +910,25 @@ impl<'a> Machine<'a> {
             let this = if matches!(this, Value::Unknown) {
                 read
             } else {
+                drop(read);
                 this
             };
-            let given = [vec![this], arguments].concat();
+            // `self: Rc<Self>`.
+            let is_counted = function.sig.receiver().is_some_and(|it| {
+                let ty = path_of(&it.ty).and_then(|it| it.segments.last());
+                it.colon_token.is_some()
+                    && ty.is_some_and(|it| it.ident == "Rc" || it.ident == "Arc")
+            });
+            let this = counted.filter(|_| is_counted).unwrap_or(this);
+            let takes = function
+                .sig
+                .receiver()
+                .is_some_and(|it| it.reference.is_none() && !matches!(*it.ty, Type::Reference(_)));
+            if takes {
+                self.moves_out(&it.receiver, &this, at)?;
+            }
+            let mut given = vec![this];
+            given.extend(arguments);
             let function = self.choose(function, &given)?;
             return self.function(&function, given, want);
         }
@@ -912,8 +955,12 @@ impl<'a> Machine<'a> {
             }
             _ => want,
         };
+        drop(read);
         let types = native::given_to(&there, &name);
         let arguments = self.arguments(&it.args, at, &types)?;
+        if takes_it(&name) {
+            self.moves_out(&it.receiver, &there, at)?;
+        }
         self.method(there, &name, arguments, turbofish, want)
     }
 
@@ -991,6 +1038,9 @@ impl<'a> Machine<'a> {
                     match self.target(&path, at) {
                         Target::Function(it) => self.gives(&it),
                         Target::Maker(ty, _) => ty,
+                        Target::Native(_) if self.alias(called, at).is_some() => {
+                            self.alias(called, at).unwrap_or_default()
+                        }
                         Target::Native(path) => match &path[..] {
                             [name] if name == "vec" => {
                                 let given = it.args.first().map(|it| self.known(it, at));
@@ -1112,7 +1162,7 @@ impl<'a> Machine<'a> {
         self.learn(&mut ty, variant.as_deref(), &given);
         Ok(match variant {
             Some(name) => self.variant(ty, name, given),
-            None => Value::structure(ty, given),
+            None => self.watched(Value::structure(ty, given)),
         })
     }
 
@@ -1169,8 +1219,8 @@ impl<'a> Machine<'a> {
         match function.open() {
             Value::Closure(closure) => {
                 let mut at = closure.at.inside();
-                for (pattern, value) in closure.code.inputs.iter().zip(&arguments) {
-                    self.fits(pattern, value, &at)?;
+                for (pattern, value) in closure.code.inputs.iter().zip(arguments) {
+                    self.fits(pattern, &value, &at)?;
                 }
                 let returns = match &closure.code.output {
                     ReturnType::Type(_, ty) => self.ty(ty, &at),
@@ -1178,7 +1228,11 @@ impl<'a> Machine<'a> {
                 };
                 at.returns = Rc::new(returns.clone());
                 let body = &closure.code.body;
-                self.deeper(&returns, |machine| machine.value(body, &at, &returns))
+                drop(closure);
+                self.deeper(&returns, |machine| {
+                    let value = machine.value(body, &at, &returns);
+                    machine.leave(&at, value)
+                })
             }
             Value::Function(function) => {
                 let function = self.choose((*function).clone(), &arguments)?;
@@ -1194,7 +1248,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(match variant {
                     Some(name) => self.variant(ty.clone(), name.clone(), fields),
-                    None => Value::structure(ty.clone(), fields),
+                    None => self.watched(Value::structure(ty.clone(), fields)),
                 })
             }
             Value::Native(path) => {
@@ -1280,6 +1334,9 @@ impl<'a> Machine<'a> {
                     self.fits(&input.pat, &value, &at)?;
                     if let syn::Pat::Ident(it) = &*input.pat {
                         at.say(&it.ident.to_string(), &ty);
+                        if matches!(&*input.ty, Type::Path(_)) {
+                            at.own(&it.ident.to_string());
+                        }
                     }
                 }
             }
@@ -1298,7 +1355,10 @@ impl<'a> Machine<'a> {
             _ => returns.with(want.clone()),
         };
         at.returns = Rc::new(returns.clone());
-        let value = self.deeper(&returns, |machine| machine.block(it.body, &at, &returns))?;
+        let value = self.deeper(&returns, |machine| {
+            let value = machine.block(it.body, &at, &returns);
+            machine.leave(&at, value)
+        })?;
         match &it.sig.output {
             ReturnType::Type(..) => Ok(value),
             ReturnType::Default => Ok(Value::Unit),
@@ -1330,6 +1390,7 @@ impl<'a> Machine<'a> {
                 name: it.name.clone(),
                 index: it.index,
                 fields: fields(&it.fields),
+                gone: Gone::new(),
             })),
             _ => value.clone(),
         }
@@ -1525,7 +1586,7 @@ impl<'a> Machine<'a> {
             let value = self.deeper(&ANY, |machine| machine.default_of(ty))?;
             fields.push((name, value));
         }
-        Ok(Value::structure(ty.clone(), fields))
+        Ok(self.watched(Value::structure(ty.clone(), fields)))
     }
 }
 

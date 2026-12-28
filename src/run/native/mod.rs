@@ -19,7 +19,10 @@ use super::{
     call::type_of,
     eval::{Machine, Result},
     ty::{ANY, ARRAY, EACH, SLICE, TUPLE, Ty, Whole},
-    value::{Function, Iter, Kind, Map, Range, Shared, Struct, Value, Values, Variant, shared},
+    value::{
+        Fields, Function, Gone, Iter, Kind, Map, Range, Shared, Struct, Value, Values, Variant,
+        shared,
+    },
 };
 use crate::{Length, read::source::Name};
 
@@ -52,6 +55,7 @@ pub fn made<'a>(ty: &str, name: &str, fields: Vec<(String, Value<'a>)>) -> Value
         name: name.to_owned(),
         index: order.iter().position(|it| *it == name).unwrap_or(0),
         fields,
+        gone: Gone::new(),
     }))
 }
 
@@ -424,14 +428,27 @@ impl<'a> Machine<'a> {
             Value::Struct(_) | Value::Variant(_) => match self.own_method(value, "clone", &[]) {
                 Ok(Some(value)) => value,
                 Ok(None) => {
-                    let copy = value.copy();
-                    if let (Value::Struct(copy), Value::Struct(old)) = (&copy, value) {
-                        for (name, value) in old.fields.borrow().iter() {
-                            let value = self.cloned(value);
-                            copy.put(name, value);
+                    let mut all = |fields: &Fields<'a>| -> Fields<'a> {
+                        let fields = fields.iter();
+                        fields
+                            .map(|(name, it)| (name.clone(), self.cloned(it)))
+                            .collect()
+                    };
+                    let copy = match value {
+                        Value::Struct(it) => {
+                            let fields = it.fields.borrow().clone();
+                            Value::structure(it.ty.clone(), all(&fields))
                         }
-                    }
-                    copy
+                        Value::Variant(it) => Value::Variant(Rc::new(Variant {
+                            ty: it.ty.clone(),
+                            name: it.name.clone(),
+                            index: it.index,
+                            fields: all(&it.fields),
+                            gone: Gone::new(),
+                        })),
+                        _ => value.copy(),
+                    };
+                    self.watched(copy)
                 }
                 Err(_) => Value::Unknown,
             },
@@ -441,6 +458,9 @@ impl<'a> Machine<'a> {
                 Value::of_kind(list.kind, all.iter().map(|it| self.cloned(it)))
             }
             Value::Option(Some(value)) => Value::some(self.cloned(value)),
+            Value::Good(value) => Value::good(self.cloned(value)),
+            Value::Error(value) => Value::error(self.cloned(value)),
+            Value::Tuple(values) => Value::tuple(values.iter().map(|it| self.cloned(it))),
             _ => value.copy(),
         }
     }
@@ -457,6 +477,33 @@ impl<'a> Machine<'a> {
         if let Some(value) = self.own_method(&read, name, &given)? {
             return Ok(value);
         }
+        // What nobody else has goes to the function whole, and not one more of it.
+        let is_place = matches!(receiver, Value::Place(_));
+        let receiver = match is_place {
+            true => receiver,
+            false => {
+                drop(receiver);
+                Value::Unknown
+            }
+        };
+        let read = match (read, name, &given[..]) {
+            (Value::Option(Some(value)), "map" | "and_then" | "is_some_and", [by])
+                if self.index.counts && !is_place =>
+            {
+                match Rc::try_unwrap(value) {
+                    Ok(value) => {
+                        let inside = if name == "map" { want.arg(0) } else { want };
+                        let value = self.call(by, vec![value], inside)?;
+                        return Ok(match name {
+                            "map" => Value::some(value),
+                            _ => value,
+                        });
+                    }
+                    Err(value) => Value::Option(Some(value)),
+                }
+            }
+            (read, ..) => read,
+        };
         // What a `&mut` is given to keeps it. The rest are only looked at.
         let given: Values = match name {
             "push" | "insert" | "set" | "send" | "chain" | "zip" | "push_back" | "push_front" => {
