@@ -56,6 +56,14 @@ impl VisitMut for Plain<'_> {
     }
 }
 
+/// `offset_of!(Type, field.other)`, as a call that has the type and the names.
+fn offset_of(input: ParseStream) -> syn::Result<Expr> {
+    let ty: syn::Type = input.parse()?;
+    input.parse::<Token![,]>()?;
+    let path = input.parse::<TokenStream>()?.to_string().replace(' ', "");
+    Ok(parse_quote! { __offset_of::<#ty>(#path) })
+}
+
 impl<'a> Plain<'a> {
     pub fn new(macros: &'a Macros, module: &'a Name) -> Self {
         Self {
@@ -107,6 +115,9 @@ impl<'a> Plain<'a> {
         match name.as_str() {
             "vec" | "smallvec" => syn::parse2(quote::quote! { vec([#tokens]) }).ok(),
             "matches" => matches.parse2(tokens).ok(),
+            "addr_of" => syn::parse2(quote::quote! { &raw const #tokens }).ok(),
+            "addr_of_mut" => syn::parse2(quote::quote! { &raw mut #tokens }).ok(),
+            "offset_of" => offset_of.parse2(tokens).ok(),
             "format" | "format_args" => {
                 let arguments = arguments(tokens)?;
                 Some(parse_quote! { format(#arguments) })

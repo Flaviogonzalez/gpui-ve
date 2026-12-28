@@ -99,6 +99,8 @@ pub enum Value<'a> {
     Context,
     /// Whatever the user put in a slot.
     Slot(Rc<str>),
+    /// Which place of the memory it leads to, and the type it is of.
+    Pointer(i128, Rc<Ty>),
     /// A `&mut`.
     Place(Rc<Place<'a>>),
 }
@@ -689,6 +691,10 @@ impl<'a> Value<'a> {
         Self::Integer(value.try_into().unwrap_or_default(), Whole::Any)
     }
 
+    pub fn pointer(at: i128, ty: Ty) -> Self {
+        Self::Pointer(at, Rc::new(ty))
+    }
+
     pub fn size(value: usize) -> Self {
         Self::Integer(value as i128, Whole::Usize)
     }
@@ -955,7 +961,7 @@ impl<'a> Value<'a> {
     }
 
     /// Whether it is the same key. The ones of a map were already compared.
-    fn is_same(&self, other: &Self) -> bool {
+    pub fn is_same(&self, other: &Self) -> bool {
         let all = |a: &[Self], b: &[Self]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is_same(b))
         };
@@ -965,6 +971,7 @@ impl<'a> Value<'a> {
             (Self::Char(a), Self::Char(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Integer(a, _), Self::Integer(b, _)) => a == b,
+            (Self::Pointer(a, _), Self::Pointer(b, _)) => a == b,
             (Self::Option(a), Self::Option(b)) => match (a, b) {
                 (Some(a), Some(b)) => a.is_same(b),
                 (a, b) => a.is_none() && b.is_none(),
