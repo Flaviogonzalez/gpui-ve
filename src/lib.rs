@@ -28,7 +28,7 @@ pub use edit::Destination;
 pub use layout::{Absolute, Align, Call, Cell, Direction, Flex, Grid, Justify, Layout, Place};
 pub use measure::{Duration, LENGTH_METHODS, Length, Unit, units_of};
 pub use read::{Skipped, read};
-pub use states::{DataType, Field, StateType, States, Variant, state_types};
+pub use states::{CodeStates, DataType, Field, StateType, States, UserCode, Variant, state_types};
 
 use std::collections::BTreeMap;
 

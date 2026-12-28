@@ -460,3 +460,42 @@ fn a_property_takes_data_of_its_type(cx: &mut TestAppContext) {
     }
     assert_eq!(style(cx), before);
 }
+
+#[gpui::test]
+fn the_data_of_another_file_is_followed_too(cx: &mut TestAppContext) {
+    let project = Project::new(
+        "files",
+        "use crate::user::User; enum Profile { Loading, Ready(User) }",
+    );
+    let user = project.0.join("src/user.rs");
+    fs::write(project.0.join("src/lib.rs"), "mod profile; mod user;").unwrap();
+    fs::write(&user, "pub struct User { pub tint: gpui::Hsla }").unwrap();
+    let (view, cx) = open(&project, true, cx);
+    mark(cx);
+    click(at(1, 100., 70.), cx);
+    press("Fill data", cx);
+    press("user.tint", cx);
+    let error = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        view.1
+            .read_with(cx, |document, _| document.data_error(&[0, 1, 0]))
+    };
+    assert_eq!(error(cx), None);
+    fs::write(&user, "pub struct User { pub color: gpui::Hsla }").unwrap();
+    assert_eq!(error(cx).unwrap(), "There is no color user.tint in Ready");
+    cx.simulate_keystrokes("secondary-s");
+
+    // Half written since the view was opened, it is not known whether it is there.
+    fs::write(&user, "pub struct User {").unwrap();
+    let saved = Document::open(project.view()).unwrap();
+    assert!(
+        saved
+            .state_error()
+            .unwrap()
+            .starts_with("src/user.rs is not Rust")
+    );
+    assert_eq!(saved.states().len(), 2);
+    assert_eq!(saved.data_error(&[0, 1, 0]), None);
+}

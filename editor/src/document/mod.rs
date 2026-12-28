@@ -336,7 +336,7 @@ impl Document {
             catalog: std::mem::replace(&mut self.catalog, catalog),
             selected: std::mem::replace(&mut self.selected, selected),
         };
-        self.refresh();
+        self.update_states();
         self.follow_selected();
         before
     }

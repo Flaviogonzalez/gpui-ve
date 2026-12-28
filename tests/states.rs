@@ -1,6 +1,8 @@
 //! The states of a view: reading them, and what a body has in each one.
 
-use gpui_ve::{Catalog, Component, Content, DataType, Node, state_types};
+use std::{fs, path::PathBuf};
+
+use gpui_ve::{Catalog, CodeStates, Component, Content, DataType, Node, UserCode, state_types};
 use serde_json::{Value, from_value, json};
 
 #[test]
@@ -184,4 +186,128 @@ fn what_is_of_a_state_goes_in_what_changes_with_it() {
     );
     let twice = json!({ "element": "div", "if": [{ "state": "A" }, { "state": "B" }] });
     has(within(true, json!([{ "node": twice }])), true, "two states");
+}
+
+/// The files of a crate, that are not there after the test.
+struct Crate(PathBuf);
+
+impl Crate {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let folder = format!("gpui-ve-crate-{name}-{}", std::process::id());
+        let this = Self(std::env::temp_dir().join(folder));
+        for (file, code) in files {
+            this.write(file, code);
+        }
+        this
+    }
+
+    fn write(&self, file: &str, code: &str) {
+        let file = self.0.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, code).unwrap();
+    }
+}
+
+impl Drop for Crate {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// The texts of the first variant of the first type.
+fn shown(found: &CodeStates) -> String {
+    found.types[0].variants[0].data(DataType::Text).join(" ")
+}
+
+#[test]
+fn the_data_is_followed_to_other_files() {
+    let files = [
+        ("src/main.rs", "mod other;"),
+        ("src/other.rs", ""),
+        (
+            "src/lib.rs",
+            "mod models; mod views; #[path = \"far/away.rs\"] mod place; mod not_there;",
+        ),
+        (
+            "src/models/mod.rs",
+            "mod team; mod user; pub use user::*; pub use team::Team as Group;",
+        ),
+        (
+            "src/models/user.rs",
+            "use super::team::Team; use crate::place::City;
+            pub struct User { pub name: Name, pub team: Team, pub city: City, pub age: Age, secret: String }
+            pub type Name = std::sync::Arc<str>; pub struct Age(pub u8);",
+        ),
+        (
+            "src/models/team.rs",
+            "pub struct Team { pub size: usize, pub lead: Option<super::User>, pub again: Box<Team> }",
+        ),
+        ("src/far/away.rs", "pub struct City { pub zip: u32 }"),
+        ("src/views.rs", "mod profile;"),
+        (
+            "src/views/profile.rs",
+            "use crate::models::{self, User};
+            enum Profile { Ready { user: User, own: models::Group, other: elsewhere::User } }",
+        ),
+    ];
+    let project = Crate::new("follow", &files);
+    let found = UserCode::default().states(&project.0.join("src/views/profile.rs"));
+    let found = found.unwrap();
+    assert_eq!(found.unknown, None);
+    assert_eq!(
+        shown(&found),
+        "user.name user.team.size user.city.zip user.age.0 own.size"
+    );
+}
+
+#[test]
+fn a_file_is_read_again_when_it_changes() {
+    let project = Crate::new(
+        "again",
+        &[
+            ("src/lib.rs", "mod user; mod profile;"),
+            ("src/user.rs", "pub struct User { pub name: String"),
+            (
+                "src/profile.rs",
+                "enum Profile { Ready(crate::user::User) }",
+            ),
+        ],
+    );
+    let file = project.0.join("src/profile.rs");
+    let mut code = UserCode::default();
+    // It was never whole, so what is in it is not known.
+    let found = code.states(&file).unwrap();
+    let unknown = found.unknown.as_deref().unwrap();
+    assert!(unknown.starts_with("src/user.rs is not Rust"), "{unknown}");
+    assert_eq!(shown(&found), "");
+    project.write("src/user.rs", "pub struct User { pub name: String }");
+    assert_eq!(shown(&code.states(&file).unwrap()), "user.name");
+    // Now it was, so that is what it says until it is whole again.
+    project.write("src/user.rs", "pub struct User { pub name: String, pub");
+    let found = code.states(&file).unwrap();
+    assert_eq!((shown(&found), found.unknown), ("user.name".into(), None));
+    project.write(
+        "src/user.rs",
+        "mod team; pub struct User { pub team: team::Team }",
+    );
+    assert_eq!(shown(&code.states(&file).unwrap()), "");
+    // A file that was declared before being there.
+    project.write("src/user/team.rs", "pub struct Team { pub size: u8 }");
+    assert_eq!(shown(&code.states(&file).unwrap()), "user.team.size");
+
+    project.write("src/profile.rs", "enum Profile {");
+    assert!(code.states(&file).unwrap_err().starts_with("is not Rust"));
+    // Out of any crate, there is only what is in it.
+    project.write(
+        "src/profile.rs",
+        "struct Own { pub id: u8 } enum Profile { Ready(Own, crate::user::User) }",
+    );
+    project.write("src/lib.rs", "");
+    assert_eq!(shown(&code.states(&file).unwrap()), "own.id");
+}
+
+#[test]
+fn an_alias_of_itself_ends() {
+    let types = state_types("type A = B; type B = A; enum Profile { Ready(A) }").unwrap();
+    assert!(types[0].variants[0].fields[0].fields.is_empty());
 }

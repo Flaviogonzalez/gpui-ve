@@ -9,12 +9,60 @@ use std::{
 };
 
 use syn::{
-    Expr, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemImpl, Lit, Meta,
+    Expr, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemImpl, ItemMod, Lit, Meta,
     PathArguments, Type, TypeParamBound, UseTree,
 };
 
 /// The path of a name, with its module: `components::button::Button`.
 pub type Name = Vec<String>;
+
+/// A module that is in another file.
+#[derive(Clone, Debug)]
+pub struct Declared {
+    pub name: String,
+    /// What its `#[path]` says.
+    path: Option<PathBuf>,
+}
+
+impl Declared {
+    /// Nothing when it is written there.
+    pub fn of(item: &ItemMod) -> Option<Self> {
+        let path = item
+            .attrs
+            .iter()
+            .find_map(|attribute| match &attribute.meta {
+                Meta::NameValue(meta) if meta.path.is_ident("path") => {
+                    text_of(&meta.value).map(PathBuf::from)
+                }
+                _ => None,
+            });
+        item.content.is_none().then(|| Self {
+            name: item.ident.to_string(),
+            path,
+        })
+    }
+
+    /// The file it is in, when `file` is the one that declares it.
+    pub fn find(&self, file: &Path, is_root: bool) -> Option<PathBuf> {
+        let folder = file.parent().unwrap_or(Path::new(""));
+        if let Some(path) = &self.path {
+            return Some(folder.join(path)).filter(|file| file.is_file());
+        }
+        // The submodules of `a/mod.rs` are in `a`, and those of `a.rs` too. Those of the root of a
+        // crate are next to it.
+        let children = if is_root || file.file_name().is_some_and(|name| name == "mod.rs") {
+            folder.to_owned()
+        } else {
+            file.with_extension("")
+        };
+        let name = &self.name;
+        let files = [
+            children.join(format!("{name}.rs")),
+            children.join(name).join("mod.rs"),
+        ];
+        files.into_iter().find(|file| file.is_file())
+    }
+}
 
 #[derive(Default)]
 pub struct Module {
@@ -71,34 +119,18 @@ impl Source {
         let text = fs::read_to_string(file)?;
         let parsed = syn::parse_file(&text)
             .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))?;
-        let folder = file.parent().unwrap_or(Path::new(""));
-        // The submodules of `a/mod.rs` are in `a`, and those of `a.rs` too. Those of the root of a
-        // crate are next to it.
         let is_root = name.len() == 1 && !self.is_own(&name);
-        let children = if is_root || file.file_name().is_some_and(|name| name == "mod.rs") {
-            folder.to_owned()
-        } else {
-            file.with_extension("")
-        };
-        for (child, path) in self.add(name.clone(), parsed.items) {
-            let file = match path {
-                Some(path) => folder.join(path),
-                None => [format!("{child}.rs"), format!("{child}/mod.rs")]
-                    .iter()
-                    .map(|path| children.join(path))
-                    .find(|path| path.is_file())
-                    .unwrap_or_default(),
-            };
+        for declared in self.add(name.clone(), parsed.items) {
             // A module of tests or of another platform may be missing.
-            if file.is_file() {
-                self.add_file([name.clone(), vec![child]].concat(), &file)?;
+            if let Some(file) = declared.find(file, is_root) {
+                self.add_file([name.clone(), vec![declared.name]].concat(), &file)?;
             }
         }
         Ok(())
     }
 
-    /// Adds a module, and returns those it declares in other files, with their `#[path]`.
-    pub fn add(&mut self, name: Name, items: Vec<Item>) -> Vec<(String, Option<PathBuf>)> {
+    /// Adds a module, and returns those it declares in other files.
+    pub fn add(&mut self, name: Name, items: Vec<Item>) -> Vec<Declared> {
         let mut module = Module::default();
         let mut files = Vec::new();
         for item in items {
@@ -107,23 +139,12 @@ impl Source {
                     let public = !matches!(item.vis, syn::Visibility::Inherited);
                     module.add_use(&item.tree, Vec::new(), public);
                 }
-                Item::Mod(item) => match item.content {
-                    Some((_, items)) => {
+                Item::Mod(item) => {
+                    files.extend(Declared::of(&item));
+                    if let Some((_, items)) = item.content {
                         self.add([name.clone(), vec![item.ident.to_string()]].concat(), items);
                     }
-                    None => {
-                        let path = item
-                            .attrs
-                            .iter()
-                            .find_map(|attribute| match &attribute.meta {
-                                Meta::NameValue(meta) if meta.path.is_ident("path") => {
-                                    text_of(&meta.value).map(PathBuf::from)
-                                }
-                                _ => None,
-                            });
-                        files.push((item.ident.to_string(), path));
-                    }
-                },
+                }
                 item => module.items.push(item),
             }
         }
@@ -262,7 +283,7 @@ impl Source {
         }
     }
 
-    fn item<'a, T>(
+    pub fn item<'a, T>(
         &'a self,
         name: &[String],
         find: impl FnMut(&'a Item) -> Option<T>,

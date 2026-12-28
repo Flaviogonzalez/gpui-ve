@@ -1,13 +1,23 @@
 //! The states a view can be in. They are the variants of a type of the user's code: here they are
 //! only read, and a body says what is there in each one.
 
-use std::iter;
+use std::{
+    fs, iter,
+    path::{Path, PathBuf},
+};
 
 use quote::ToTokens;
 use serde::{Deserialize, Serialize};
 use syn::{GenericArgument, Item, PathArguments, Type, Visibility};
 
-use crate::{Component, Condition, Content, Node, read::snake};
+use crate::{
+    Component, Condition, Content, Node,
+    read::{
+        files::Files,
+        snake,
+        source::{Name, Source, segments},
+    },
+};
 
 /// Where the type is.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +57,7 @@ pub struct Field {
     pub types: Vec<DataType>,
     /// Only the module that has it can use it.
     pub is_private: bool,
-    /// What is in it, when its type is a `struct` of the same file.
+    /// What is in it, when its type is a `struct` of the same crate.
     pub fields: Vec<Field>,
 }
 
@@ -93,36 +103,87 @@ impl Variant {
 }
 
 /// The types of a file that have states: each `enum`, and each other name for a `Result` or an
-/// `Option`.
+/// `Option`. Only what is in this file is known.
 pub fn state_types(code: &str) -> syn::Result<Vec<StateType>> {
     let file = syn::parse_file(code)?;
-    let mut reader = Reader::default();
-    reader.find(&file.items);
-    Ok(reader.types())
+    let mut source = Source::default();
+    source.add(Vec::new(), file.items.clone());
+    Ok(types_in(&source, &[], &file.items))
 }
 
-/// What there is in a file, also in the modules that are written in it.
+/// The code of the user, to read its states each time it changes.
 #[derive(Default)]
-struct Reader<'a> {
-    items: Vec<&'a Item>,
+pub struct UserCode {
+    files: Files,
+    /// The file that was asked for, and what is there.
+    last: Option<(PathBuf, CodeStates)>,
 }
 
-impl<'a> Reader<'a> {
-    fn find(&mut self, items: &'a [Item]) {
-        for item in items {
-            match item {
-                Item::Mod(item) => {
-                    if let Some((_, items)) = &item.content {
-                        self.find(items);
-                    }
-                }
-                item => self.items.push(item),
-            }
-        }
-    }
+/// What a file says about the states, with what is in the rest of its crate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodeStates {
+    pub types: Vec<StateType>,
+    /// A file of the crate that can't be read, and why. Some data can be missing because of it.
+    pub unknown: Option<String>,
+}
 
-    fn types(&self) -> Vec<StateType> {
-        let types = self.items.iter().filter_map(|item| match item {
+impl UserCode {
+    /// The types of `file` that have states. It is cheap when nothing changed. The error says why
+    /// this file can't be read, and it goes after its name.
+    pub fn states(&mut self, file: &Path) -> Result<CodeStates, String> {
+        let file = fs::canonicalize(file).map_err(|error| format!("can't be read: {error}"))?;
+        let (module, is_new) = self.files.look(&file);
+        if let Some(error) = self.files.error(&file) {
+            // It has to be read when it is fixed, even if it is as it was before.
+            self.last = None;
+            return Err(error.to_owned());
+        }
+        if let Some((last, states)) = &self.last
+            && !is_new
+            && *last == file
+        {
+            return Ok(states.clone());
+        }
+        let source = self.files.source();
+        let unknown = self.files.unknown().map(|(path, error)| {
+            // From the folder that has both.
+            let mut folders = file.ancestors().skip(1);
+            let path = folders.find_map(|folder| path.strip_prefix(folder.parent()?).ok());
+            let path = path.unwrap_or(&file).display().to_string();
+            format!("{} {error}", path.replace('\\', "/"))
+        });
+        let states = CodeStates {
+            types: types_in(&source, &module, self.files.items(&file)),
+            unknown,
+        };
+        self.last = Some((file, states.clone()));
+        Ok(states)
+    }
+}
+
+/// The types that are in a module, and in the ones that are written in it.
+fn types_in(source: &Source, module: &[String], items: &[Item]) -> Vec<StateType> {
+    let reader = Reader { source, module };
+    let types = items.iter().flat_map(|item| match item {
+        Item::Mod(item) => {
+            let module = [module, &[item.ident.to_string()]].concat();
+            let items = item.content.as_ref().map_or(&[][..], |(_, items)| items);
+            types_in(source, &module, items)
+        }
+        item => reader.state_type(item).into_iter().collect(),
+    });
+    types.collect()
+}
+
+/// Reads types as they are seen in a module.
+struct Reader<'a> {
+    source: &'a Source,
+    module: &'a [String],
+}
+
+impl Reader<'_> {
+    fn state_type(&self, item: &Item) -> Option<StateType> {
+        match item {
             Item::Enum(item) => {
                 let variants = item.variants.iter().map(|variant| Variant {
                     name: variant.ident.to_string(),
@@ -138,8 +199,7 @@ impl<'a> Reader<'a> {
                 variants: self.of_std(&item.ty)?,
             }),
             _ => None,
-        });
-        types.collect()
+        }
     }
 
     /// A `Result` of another crate can have its error already said, so only what is seen is there.
@@ -185,33 +245,8 @@ impl<'a> Reader<'a> {
     }
 
     /// `inside` has the types it is in, because one can have itself behind a pointer.
-    fn field(&self, name: String, ty: &Type, is_private: bool, inside: &mut Vec<String>) -> Field {
-        let inner = pointed(ty);
-        let own = last_segment(inner).map(|last| last.ident.to_string());
-        let found = own.filter(|own| !inside.contains(own)).and_then(|own| {
-            self.items.iter().find_map(|item| match item {
-                Item::Struct(item) if item.ident == own => Some((own.clone(), item)),
-                _ => None,
-            })
-        });
-        // One of the user can be called as one of GPUI.
-        let types = if found.is_some() {
-            Vec::new()
-        } else {
-            types_of(inner)
-        };
-        let fields = found.map_or_else(Vec::new, |(own, item)| {
-            inside.push(own);
-            let fields = item.fields.iter().enumerate().map(|(index, field)| {
-                let name = field.ident.as_ref();
-                let name = name.map_or(index.to_string(), ToString::to_string);
-                let is_private = matches!(field.vis, Visibility::Inherited);
-                self.field(name, &field.ty, is_private, inside)
-            });
-            let fields = fields.collect();
-            inside.pop();
-            fields
-        });
+    fn field(&self, name: String, ty: &Type, is_private: bool, inside: &mut Vec<Name>) -> Field {
+        let (types, fields) = self.within(ty, inside);
         Field {
             name,
             ty: text(ty),
@@ -219,6 +254,41 @@ impl<'a> Reader<'a> {
             is_private,
             fields,
         }
+    }
+
+    /// What a type can be used as, and what is in it.
+    fn within(&self, ty: &Type, inside: &mut Vec<Name>) -> (Vec<DataType>, Vec<Field>) {
+        let inner = pointed(ty);
+        let own = match inner {
+            Type::Path(path) => self.source.resolve(self.module, &segments(&path.path)),
+            _ => None,
+        };
+        // One of the user can be called as one of GPUI.
+        let Some(own) = own else {
+            return (types_of(inner), Vec::new());
+        };
+        if inside.contains(&own) {
+            return Default::default();
+        }
+        let (ident, module) = own.split_last().expect("a type has a name");
+        let there = Reader { module, ..*self };
+        inside.push(own.clone());
+        let found = self.source.item(&own, |item| match item {
+            Item::Struct(item) if item.ident == ident => {
+                let fields = item.fields.iter().enumerate().map(|(index, field)| {
+                    let name = field.ident.as_ref();
+                    let name = name.map_or(index.to_string(), ToString::to_string);
+                    let is_private = matches!(field.vis, Visibility::Inherited);
+                    there.field(name, &field.ty, is_private, inside)
+                });
+                Some((Vec::new(), fields.collect()))
+            }
+            // Another name for a type.
+            Item::Type(item) if item.ident == ident => Some(there.within(&item.ty, inside)),
+            _ => None,
+        });
+        inside.pop();
+        found.unwrap_or_default()
     }
 }
 

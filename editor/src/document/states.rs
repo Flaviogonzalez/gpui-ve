@@ -1,9 +1,10 @@
 //! The states of the view. The user's code says which ones there are: it is read, and never written.
 
-use std::fs;
 use std::path::{Path as FilePath, PathBuf};
 
-use gpui_ve::{Catalog, Component, Content, DataType, Node, StateType, Variant, state_types};
+use gpui_ve::{
+    Catalog, CodeStates, Component, Content, DataType, Node, StateType, UserCode, Variant,
+};
 
 use super::{Document, Path};
 use crate::data::used;
@@ -13,7 +14,11 @@ use crate::data::used;
 pub(super) struct Code {
     /// The file, as the view says it.
     file: String,
-    types: Vec<StateType>,
+    /// All that was read of the crate it is in.
+    user: UserCode,
+    found: CodeStates,
+    /// Why it could not be read.
+    read_error: Option<String>,
     /// Why the states are not known.
     error: Option<String>,
     states: Vec<ViewState>,
@@ -54,12 +59,13 @@ impl Document {
 
     /// The types that can be chosen in the file.
     pub fn state_types(&self) -> &[StateType] {
-        &self.code.types
+        &self.code.found.types
     }
 
     /// Why the states could not be read.
     pub fn state_error(&self) -> Option<&str> {
-        self.code.error.as_deref()
+        let unknown = self.code.found.unknown.as_deref();
+        self.code.error.as_deref().or(unknown)
     }
 
     /// Changes another state. What is selected stays if it is there too.
@@ -106,6 +112,9 @@ impl Document {
         let state = self.states().iter().find(|state| state.name == name)?;
         // Without the code it is not known.
         state.variant.as_ref()?;
+        if self.code.found.unknown.is_some() {
+            return None;
+        }
         let is_there = self.data(path, ty).iter().any(|it| it == data);
         (!is_there).then(|| format!("There is no {} {data} in {name}", ty.name()))
     }
@@ -171,21 +180,46 @@ impl Document {
     pub fn refresh(&mut self) -> bool {
         let states = self.component().states.as_ref();
         let file = states.map_or(String::new(), |states| states.file.clone());
-        let (types, error) = match self.read_types() {
-            Ok(types) => (types, None),
+        let mut user = std::mem::take(&mut self.code.user);
+        let (found, read_error) = match self.read_code(&mut user) {
+            Ok(found) => (found, None),
             // It can be half written, so what it said the last time is still there.
-            Err(error) if file == self.code.file => (self.code.types.clone(), Some(error)),
-            Err(error) => (Vec::new(), Some(error)),
+            Err(error) if file == self.code.file => (self.code.found.clone(), Some(error)),
+            Err(error) => (CodeStates::default(), Some(error)),
         };
-        let mut code = Code {
+        self.set_code(Code {
             file,
-            types,
-            error,
-            states: Vec::new(),
-            active: self.code.active.take(),
+            user,
+            found,
+            read_error,
+            ..Code::default()
+        })
+    }
+
+    /// The view changed, and the code is as it was read unless it is of another file now.
+    pub(super) fn update_states(&mut self) {
+        let states = self.component().states.as_ref();
+        if states.map_or("", |states| &states.file) != self.code.file {
+            self.refresh();
+            return;
+        }
+        let code = &mut self.code;
+        let code = Code {
+            file: code.file.clone(),
+            user: std::mem::take(&mut code.user),
+            found: code.found.clone(),
+            read_error: code.read_error.clone(),
+            ..Code::default()
         };
+        self.set_code(code);
+    }
+
+    /// True when something is not as it was.
+    fn set_code(&mut self, mut code: Code) -> bool {
+        code.error = code.read_error.clone();
+        code.active = self.code.active.take();
         code.find_states(&self.catalog.components[0]);
-        let is_same = code.types == self.code.types
+        let is_same = code.found == self.code.found
             && code.error == self.code.error
             && code.states == self.code.states;
         self.code = code;
@@ -196,14 +230,14 @@ impl Document {
         !is_same
     }
 
-    fn read_types(&self) -> Result<Vec<StateType>, String> {
+    fn read_code(&self, user: &mut UserCode) -> Result<CodeStates, String> {
         let Some(states) = &self.component().states else {
-            return Ok(Vec::new());
+            return Ok(CodeStates::default());
         };
         let file = self.find(FilePath::new(&states.file));
         let file = file.ok_or_else(|| format!("There is no {}", states.file))?;
-        let code = fs::read_to_string(file).map_err(|error| error.to_string())?;
-        state_types(&code).map_err(|error| format!("{} is not Rust: {error}", states.file))
+        user.states(&file)
+            .map_err(|error| format!("{} {error}", states.file))
     }
 
     /// From the folder of the view, or the nearest one that has it. This way it can be written from
@@ -225,7 +259,7 @@ impl Code {
         else {
             return;
         };
-        let found = self.types.iter().find(|ty| ty.name == chosen.name);
+        let found = self.found.types.iter().find(|ty| ty.name == chosen.name);
         if found.is_none() && self.error.is_none() {
             let message = format!("There is no `{}` in {}", chosen.name, chosen.file);
             self.error = Some(message);

@@ -4,7 +4,8 @@
 //! public `struct` that derives `IntoElement`, and its properties are the arguments of `new` and
 //! the methods that take `self` and return it. What it can't describe, it reports.
 
-mod source;
+pub(crate) mod files;
+pub(crate) mod source;
 #[cfg(test)]
 mod tests;
 

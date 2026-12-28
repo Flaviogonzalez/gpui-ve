@@ -62,7 +62,8 @@ What is of a state can use its data. The `+` at the side of a property opens the
 
 - Nothing is converted: an `f64` is not offered for the opacity, and an `Option` or a date is not a text.
 - What has no name in the variant is called as its type: `user` in `Ready(User)`, and `value` when it is a `String` or a number.
-- What is in a `struct` is known when it is in the same file. A `struct` of another file is only a name.
+- What is in a `struct` is known when it is in the same crate. It is followed through its modules, `use`, re-exports and other names for a type, from the nearest `lib.rs` or `main.rs` that gets to the file. A `struct` of another crate, also of the same workspace, is only a name, and so is what a macro writes.
+- A file that is half written says what it said the last time it was whole. If it never was since the view was opened, the panel says which one it is, and no data is marked as missing.
 - A reference, a `Box`, an `Rc` or an `Arc` is the same as what it leads to.
 - A private field is listed in the state, but the view can't use it.
 
