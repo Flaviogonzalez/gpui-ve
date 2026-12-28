@@ -498,8 +498,8 @@ impl<'a> Machine<'a> {
         }
         // In a list, one says the type of the others.
         if want.is_any()
-            && let Some(like) = values.iter().find(|it| !is_loose(it)).cloned()
-            && values.iter().any(is_loose)
+            && let Some(like) = values.iter().find(|it| !has_loose(it)).cloned()
+            && values.iter().any(has_loose)
         {
             values = values.into_iter().map(|it| settle(it, &like)).collect();
         }
@@ -996,8 +996,28 @@ pub fn is_loose(value: &Value) -> bool {
     )
 }
 
+/// Whether something in it has no type yet.
+fn has_loose(value: &Value) -> bool {
+    match value {
+        Value::Tuple(it) => it.iter().any(has_loose),
+        Value::Option(Some(it)) => has_loose(it),
+        value => is_loose(value),
+    }
+}
+
 /// A number that has no type yet, with the one of another that is in the same place.
 pub fn settle<'a>(value: Value<'a>, like: &Value<'a>) -> Value<'a> {
+    // What is not known can be inside.
+    match (&value, like) {
+        (Value::Tuple(it), Value::Tuple(like)) if it.iter().any(has_loose) => {
+            let parts = it.iter().zip(like.iter());
+            return Value::tuple(parts.map(|(it, like)| settle(it.clone(), like)));
+        }
+        (Value::Option(Some(it)), Value::Option(Some(like))) if has_loose(it) => {
+            return Value::some(settle((**it).clone(), like));
+        }
+        _ => {}
+    }
     if !is_loose(&value) {
         return value;
     }

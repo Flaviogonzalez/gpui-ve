@@ -224,6 +224,11 @@ pub fn widened<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
 }
 
 /// `u8::MAX`, `f64::consts::PI` and the others.
+/// The number that a `NonZeroU8` has.
+pub fn not_zero(ty: &str) -> Option<Whole> {
+    Whole::of(&ty.strip_prefix("NonZero")?.to_lowercase())
+}
+
 pub fn constant<'a>(of: Option<&str>, name: &str) -> Option<Value<'a>> {
     use std::f64::consts;
     if let Some(whole) = of.and_then(Whole::of) {
@@ -231,6 +236,14 @@ pub fn constant<'a>(of: Option<&str>, name: &str) -> Option<Value<'a>> {
             "MAX" => Value::Integer(whole.most(), whole),
             "MIN" => Value::Integer(whole.least(), whole),
             "BITS" => Value::Integer(whole.bits().into(), Whole::U32),
+            _ => return None,
+        });
+    }
+    if let Some(whole) = of.and_then(not_zero) {
+        return Some(match name {
+            "MAX" => Value::Integer(whole.most(), whole),
+            "MIN" if whole.is_signed() => Value::Integer(whole.least(), whole),
+            "MIN" => Value::Integer(1, whole),
             _ => return None,
         });
     }

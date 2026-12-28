@@ -6,6 +6,7 @@
 mod format;
 mod function;
 mod gpui;
+pub mod hash;
 mod hold;
 mod iter;
 mod list;
@@ -63,6 +64,7 @@ pub fn map<'a>(is_sorted: bool) -> Value<'a> {
     Value::Map(shared(Map {
         entries: Vec::new(),
         is_sorted,
+        hasher: None,
     }))
 }
 
@@ -613,6 +615,9 @@ impl<'a> Machine<'a> {
             _ => None,
         };
         if let Some(value) = found {
+            return Ok(value);
+        }
+        if let Some(value) = self.hash_method(read, name, &given)? {
             return Ok(value);
         }
         if let Some(value) = self.any_method(read, name, &given, want)? {
