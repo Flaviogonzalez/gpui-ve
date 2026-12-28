@@ -31,9 +31,9 @@ pub struct Editor {
     is_closing: bool,
     writing: Option<Writing>,
     /// The list that is open.
-    list: Option<&'static str>,
+    list: Option<SharedString>,
     /// The one that was open when the button of the mouse went down.
-    closed: Option<&'static str>,
+    closed: Option<SharedString>,
 }
 
 impl Editor {
@@ -137,12 +137,12 @@ impl Editor {
     }
 
     pub(crate) fn is_open(&self, list: &str) -> bool {
-        self.list == Some(list)
+        self.list.as_deref() == Some(list)
     }
 
     /// The click that asks for it already closed the one that was open.
-    pub(crate) fn toggle(&mut self, list: &'static str, cx: &mut Context<Self>) {
-        self.list = (self.closed != Some(list)).then_some(list);
+    pub(crate) fn toggle(&mut self, list: SharedString, cx: &mut Context<Self>) {
+        self.list = (self.closed.as_ref() != Some(&list)).then_some(list);
         cx.notify();
     }
 

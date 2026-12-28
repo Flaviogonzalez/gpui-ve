@@ -49,9 +49,28 @@ All the screens are the same body, not copies of it. A `div` can be marked as ch
 - What is put in a marked `div` is only of the state of its screen. Out of it, it is in all of them.
 - Where a state has nothing yet, its name takes the space that another state has there. It can start from what another one has.
 - The file is read again every second. A new variant is a new screen. One that is not in the code any more keeps its screen, at the end, until its design is deleted. One that was renamed is a new one and one that is gone, and the new one can start from the other.
-- If the file can't be read, the panel says why, and only the states that have a design are drawn.
+- If the file can't be read, for example because it is half written, the panel says why and the states are the ones of the last time. When it could not be read since the view was opened, only the ones that have a design are drawn.
 
-The data of a variant is shown with its type, but a text can't use it yet. What is around the view has no states, and is drawn over the screens if it is where one of them goes.
+What is of a state can use its data. The `+` at the side of a property opens the data of the state that has its type, and the property is then connected to it: it shows `user.name` in place of a value, and the `×` takes it out.
+
+| Property | Data |
+| --- | --- |
+| What a text says | A `String`, a number, a `bool` or a `char` |
+| Visible | A `bool`. When it is false the element is not seen, and it still takes its space |
+| Opacity | An `f32`, from 0 to 1 |
+| Fill, and the color of the text and of the border | An `Hsla` or an `Rgba` |
+
+- Nothing is converted: an `f64` is not offered for the opacity, and an `Option` or a date is not a text.
+- What has no name in the variant is called as its type: `user` in `Ready(User)`, and `value` when it is a `String` or a number.
+- What is in a `struct` is known when it is in the same file. A `struct` of another file is only a name.
+- A reference, a `Box`, an `Rc` or an `Arc` is the same as what it leads to.
+- A private field is listed in the state, but the view can't use it.
+
+The value is only known when the view is used. In the canvas a text is `{user.name}`, a color is purple, and what depends on a `bool` or an opacity is seen as if it had none.
+
+When the code changes and the data is not there any more, or it has another type, or the element is moved to where it isn't, it is red and the panel says why. The rest of the view stays as it is.
+
+What is around the view has no states, and is drawn over the screens if it is where one of them goes.
 
 ## Creating
 

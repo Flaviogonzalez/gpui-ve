@@ -1,7 +1,7 @@
 //! The states of the view: which ones there are, and what changes with them.
 
-use gpui::{Context, Div, ParentElement, SharedString, Styled, div};
-use gpui_ve::Node;
+use gpui::{Context, Div, ParentElement, SharedString, Styled, div, px};
+use gpui_ve::{Content, Field, Node};
 
 use crate::document::Document;
 use crate::editor::Editor;
@@ -66,9 +66,8 @@ pub(super) fn state(document: &Document, editor: &Editor, cx: &Context<Editor>) 
             .child(hint("It is not in the code any more."))
             .child(options([delete], cx));
     }
-    for (name, ty) in &state.fields {
-        section = section.child(row(name.clone()).child(SharedString::from(ty.clone())));
-    }
+    let fields = state.variant.iter().flat_map(|variant| &variant.fields);
+    section = section.children(data(fields, 0));
     let is_missing = document
         .component()
         .body
@@ -87,6 +86,27 @@ pub(super) fn state(document: &Document, editor: &Editor, cx: &Context<Editor>) 
         section = section.child(row("Start from").child(list("start from", choices, editor, cx)));
     }
     Some(section)
+}
+
+/// The data and what is in it, each one with its type.
+fn data<'a>(fields: impl IntoIterator<Item = &'a Field>, level: usize) -> Vec<Div> {
+    let mut rows = Vec::new();
+    for field in fields {
+        let mut ty = field.ty.clone();
+        if field.is_private {
+            ty.push_str(", private");
+        }
+        rows.push(
+            div()
+                .flex()
+                .gap_2()
+                .pl(px(12. * level as f32))
+                .child(SharedString::from(field.name.clone()))
+                .child(div().text_color(theme::dim()).child(SharedString::from(ty))),
+        );
+        rows.extend(data(&field.fields, level + 1));
+    }
+    rows
 }
 
 /// Whether the node changes with the state.
@@ -117,7 +137,7 @@ pub(super) fn node(node: &Node, document: &Document, cx: &Context<Editor>) -> Op
 fn lacks(node: &Node, state: &str) -> bool {
     node.by_state && !node.has_state(state)
         || node.children().iter().any(|child| match child {
-            gpui_ve::Content::Node(child) => lacks(child, state),
+            Content::Node(child) => lacks(child, state),
             _ => false,
         })
 }

@@ -6,7 +6,9 @@ use gpui::{
 };
 use gpui_ve::{Node, StyleValue};
 
+use super::data;
 use super::layout::{MARGIN, PADDING};
+use crate::data::Target;
 use crate::editor::Editor;
 use crate::panels::controls::{Choice, field, list, options};
 use crate::property::Property;
@@ -137,10 +139,10 @@ pub(super) fn typography(node: &Node, editor: &Editor, cx: &Context<Editor>) -> 
 
 /// The color of the text, and what is behind it.
 pub(super) fn colors(editor: &Editor, cx: &Context<Editor>) -> [Div; 2] {
-    let field = |property| field(property, "", editor, cx);
+    let property = |name, property| data::property(name, property, "", editor, cx);
     [
-        section("Color").child(row("Text").child(field(Property::TextColor))),
-        section("Background").child(row("Fill").child(field(Property::Fill))),
+        section("Color").child(property("Text", Property::TextColor)),
+        section("Background").child(property("Fill", Property::Fill)),
     ]
 }
 
@@ -148,7 +150,13 @@ pub(super) fn border(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div 
     let field = |property| field(property, "", editor, cx);
     let is_dashed = resolve(node).border_style == Some(BorderStyle::Dashed);
     section("Border")
-        .child(row("Color").child(field(Property::BorderColor)))
+        .child(data::property(
+            "Color",
+            Property::BorderColor,
+            "",
+            editor,
+            cx,
+        ))
         .child(row("Style").child(options(switch(DASHED, is_dashed, ["Solid", "Dashed"]), cx)))
         .child(row("Width").child(field(Property::Border)))
 }
@@ -162,8 +170,20 @@ pub(super) fn appearance(node: &Node, editor: &Editor, cx: &Context<Editor>) -> 
     let visible = switch(INVISIBLE, is_invisible, ["Yes", "No"]);
     let overflow = switch(HIDDEN, is_hidden, ["Visible", "Hidden"]);
     section("Appearance")
-        .child(row("Opacity").child(field(Property::Opacity, "%")))
-        .child(row("Visible").child(options(visible, cx)))
+        .child(data::property(
+            "Opacity",
+            Property::Opacity,
+            "%",
+            editor,
+            cx,
+        ))
+        .child(data::with_data(
+            "Visible",
+            Target::Visible,
+            options(visible, cx),
+            editor,
+            cx,
+        ))
         .child(row("Overflow").child(options(overflow, cx)))
         .child(row("Corners").child(field(Property::Radius, "")))
 }

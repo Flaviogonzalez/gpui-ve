@@ -3,13 +3,16 @@
 use std::fs;
 use std::path::{Path as FilePath, PathBuf};
 
-use gpui_ve::{Catalog, Component, Content, StateType, state_types};
+use gpui_ve::{Catalog, Component, Content, DataType, Node, StateType, Variant, state_types};
 
 use super::{Document, Path};
+use crate::data::used;
 
 /// The code that has the states, as it was last read.
 #[derive(Default)]
 pub(super) struct Code {
+    /// The file, as the view says it.
+    file: String,
     types: Vec<StateType>,
     /// Why the states are not known.
     error: Option<String>,
@@ -22,8 +25,8 @@ pub(super) struct Code {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewState {
     pub name: String,
-    /// The data that is there in it, with its type.
-    pub fields: Vec<(String, String)>,
+    /// As it is in the code. Nothing when it is not there, or it can't be read.
+    pub variant: Option<Variant>,
     /// It has something in the view, but it is not in the code any more.
     pub is_gone: bool,
 }
@@ -84,6 +87,78 @@ impl Document {
         nodes.find_map(|node| node.state())
     }
 
+    /// The data that can be used as this in this path.
+    pub fn data(&self, path: &[usize], ty: DataType) -> Vec<String> {
+        let state = self.state_of(path);
+        let mut states = self.states().iter();
+        let state = states.find(|it| Some(&it.name[..]) == state);
+        let variant = state.and_then(|state| state.variant.as_ref());
+        variant.map_or_else(Vec::new, |variant| variant.data(ty))
+    }
+
+    /// Why this data can't be used in this path, if it can't.
+    pub(crate) fn why_lost(&self, path: &[usize], data: &str, ty: DataType) -> Option<String> {
+        let Some(name) = self.state_of(path) else {
+            return Some(format!(
+                "{data} is only there in a state, and this is in all"
+            ));
+        };
+        let state = self.states().iter().find(|state| state.name == name)?;
+        // Without the code it is not known.
+        state.variant.as_ref()?;
+        let is_there = self.data(path, ty).iter().any(|it| it == data);
+        (!is_there).then(|| format!("There is no {} {data} in {name}", ty.name()))
+    }
+
+    /// The first data that what is in this path uses and is not there.
+    pub fn data_error(&self, path: &[usize]) -> Option<String> {
+        let mut used = self.used(path).into_iter();
+        used.find_map(|(data, ty)| self.why_lost(path, &data, ty))
+    }
+
+    fn used(&self, path: &[usize]) -> Vec<(String, DataType)> {
+        if let Some(node) = self.node(path) {
+            return used(node);
+        }
+        let Some((index, inner)) = path.split_first() else {
+            return Vec::new();
+        };
+        let component = self.components().get(*index);
+        match component.and_then(|component| component.content(inner)) {
+            Some(Content::Data(data)) => vec![(data.clone(), DataType::Text)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The data that is not there, with the path of what uses it.
+    pub(crate) fn lost_data(&self) -> Vec<(Path, String)> {
+        fn add(node: &Node, path: Path, paths: &mut Vec<Path>) {
+            for (index, content) in node.children().iter().enumerate() {
+                let path = [&path[..], &[index]].concat();
+                match content {
+                    Content::Node(node) => add(node, path, paths),
+                    _ => paths.push(path),
+                }
+            }
+            paths.push(path);
+        }
+        let mut paths = Vec::new();
+        for (root, component) in self.components().iter().enumerate() {
+            if let Some(body) = &component.body {
+                add(body, vec![root], &mut paths);
+            }
+        }
+        let mut lost = Vec::new();
+        for path in paths {
+            for (data, ty) in self.used(&path) {
+                if self.why_lost(&path, &data, ty).is_some() {
+                    lost.push((path.clone(), data));
+                }
+            }
+        }
+        lost
+    }
+
     /// The state of what is selected is the one that is being changed.
     pub(super) fn follow_selected(&mut self) {
         let selected = self.selected.as_deref().unwrap_or_default();
@@ -94,11 +169,16 @@ impl Document {
 
     /// Reads the code again. True when something is not as it was.
     pub fn refresh(&mut self) -> bool {
+        let states = self.component().states.as_ref();
+        let file = states.map_or(String::new(), |states| states.file.clone());
         let (types, error) = match self.read_types() {
             Ok(types) => (types, None),
+            // It can be half written, so what it said the last time is still there.
+            Err(error) if file == self.code.file => (self.code.types.clone(), Some(error)),
             Err(error) => (Vec::new(), Some(error)),
         };
         let mut code = Code {
+            file,
             types,
             error,
             states: Vec::new(),
@@ -155,7 +235,7 @@ impl Code {
             .iter()
             .map(|variant| ViewState {
                 name: variant.name.clone(),
-                fields: variant.fields.clone(),
+                variant: Some(variant.clone()),
                 is_gone: false,
             })
             .collect();
@@ -163,7 +243,7 @@ impl Code {
             if !variants.iter().any(|variant| variant.name == name) {
                 self.states.push(ViewState {
                     name,
-                    fields: Vec::new(),
+                    variant: None,
                     // Without the code it is not known.
                     is_gone: found.is_some(),
                 });

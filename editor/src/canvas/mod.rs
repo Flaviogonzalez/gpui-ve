@@ -432,7 +432,12 @@ impl Canvas {
     }
 
     /// The view in its screen, or a component that is around it.
-    fn component(&self, shown: &Shown, look: Look) -> impl IntoElement + use<> {
+    fn component(
+        &self,
+        shown: &Shown,
+        lost: &[(Path, String)],
+        look: Look,
+    ) -> impl IntoElement + use<> {
         let press = self.pressed();
         let dragged = press.and_then(Press::dragged);
         let zoom = look.zoom;
@@ -454,9 +459,8 @@ impl Canvas {
             None => place.text_color(theme::text()),
         };
         place.children(draw::draw(
-            shown.component,
-            shown.root,
-            shown.state.map(|state| &state.name[..]),
+            shown,
+            lost,
             &self.areas.on(shown.screen),
             zoom,
             press.is_some(),
@@ -555,10 +559,11 @@ impl Render for Canvas {
             None => stage,
             Some(look) => {
                 let mut stage = stage;
+                let lost = self.document.read(cx).lost_data();
                 for shown in shown(self.document.read(cx)) {
                     stage = stage
                         .child(self.title(&shown, look, cx))
-                        .child(self.component(&shown, look));
+                        .child(self.component(&shown, &lost, look));
                 }
                 stage.child(self.marks(cx)).child(self.zoom_bar(look, cx))
             }

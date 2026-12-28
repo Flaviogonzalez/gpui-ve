@@ -11,7 +11,9 @@ use gpui::{
     AbsoluteLength, DefiniteLength, FontWeight, Hsla, Length as GpuiLength, StyleRefinement,
     Styled, auto, px, relative, rems, rgba,
 };
-use gpui_ve::{Color, Length, Method, Node, StyleRule, StyleValue};
+use gpui_ve::{Color, DataType, Length, Method, Node, StyleRule, StyleValue};
+
+use crate::theme;
 
 type Plain = fn(Box<dyn Any>) -> Box<dyn Any>;
 
@@ -46,6 +48,7 @@ pub(crate) fn apply(
             let text = value.text.clone();
             (name == "font_family").then(|| style.font_family(text))
         }
+        Some(StyleValue::Data(_)) => with_data(style, name, theme::by_state().into()),
         Some(StyleValue::Theme(value)) => {
             return Err(format!(
                 "`{name}` uses `{}` of the theme, which is not read yet",
@@ -57,6 +60,30 @@ pub(crate) fn apply(
         None => format!("GPUI has no style method `{name}` that takes nothing"),
         Some(_) => format!("`{name}` can't be drawn with this value"),
     })
+}
+
+/// The type of the data that a method takes as it is.
+pub(crate) fn data_type(name: &str) -> Option<DataType> {
+    let style = StyleRefinement::default();
+    if with_color(style.clone(), name, Hsla::default()).is_some() {
+        Some(DataType::Color)
+    } else {
+        with_float(style, name, 1.).map(|_| DataType::Number)
+    }
+}
+
+/// The value is only known when the view is used. A color is drawn as `mark`, softer when it is
+/// behind something, and a number as if it was not there.
+pub(crate) fn with_data(style: StyleRefinement, name: &str, mark: Hsla) -> Option<StyleRefinement> {
+    match data_type(name)? {
+        DataType::Color => {
+            let alone = with_color(StyleRefinement::default(), name, mark)?;
+            let is_behind = alone.background.is_some();
+            let mark = if is_behind { mark.opacity(0.3) } else { mark };
+            with_color(style, name, mark)
+        }
+        _ => Some(style),
+    }
 }
 
 /// The pixels in a rem, in a window that doesn't change it.
@@ -261,20 +288,31 @@ fn with_color(style: StyleRefinement, name: &str, color: Hsla) -> Option<StyleRe
 
 fn with_number(style: StyleRefinement, name: &str, value: f64) -> Option<StyleRefinement> {
     match name {
-        "opacity" | "flex_grow" | "flex_shrink" | "aspect_ratio" => {
-            call!(style, name, value as f32, [opacity flex_grow flex_shrink aspect_ratio])
-        }
         "font_weight" => Some(style.font_weight(FontWeight(value as f32))),
         "line_clamp" => Some(style.line_clamp(value as usize)),
         "col_start" | "col_end" | "row_start" | "row_end" => {
             call!(style, name, value as i16, [col_start col_end row_start row_end])
         }
-        _ => call!(style, name, value as u16, [
-            grid_cols grid_cols_min_content grid_cols_max_content
-            grid_rows grid_rows_min_content grid_rows_max_content
-            col_span row_span
-        ]),
+        "grid_cols"
+        | "grid_cols_min_content"
+        | "grid_cols_max_content"
+        | "grid_rows"
+        | "grid_rows_min_content"
+        | "grid_rows_max_content"
+        | "col_span"
+        | "row_span" => {
+            call!(style, name, value as u16, [
+                grid_cols grid_cols_min_content grid_cols_max_content
+                grid_rows grid_rows_min_content grid_rows_max_content
+                col_span row_span
+            ])
+        }
+        _ => with_float(style, name, value as f32),
     }
+}
+
+fn with_float(style: StyleRefinement, name: &str, value: f32) -> Option<StyleRefinement> {
+    call!(style, name, value, [opacity flex_grow flex_shrink aspect_ratio])
 }
 
 fn with_length(style: StyleRefinement, name: &str, length: Length) -> Option<StyleRefinement> {

@@ -88,39 +88,7 @@ pub(super) fn list(
 ) -> impl IntoElement + use<> {
     let chosen = choices.iter().find(|choice| choice.is_on);
     let chosen = chosen.map_or("Mixed".into(), |choice| choice.name.clone());
-    let menu = editor.is_open(id).then(|| {
-        let choices = choices.into_iter().map(|choice| {
-            let option = div()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .hover(|style| style.bg(theme::control_on()))
-                .child(choice.name.clone());
-            let option = if choice.is_on {
-                option.text_color(theme::selected())
-            } else {
-                option
-            };
-            choice.listen(option, cx)
-        });
-        let choices: Vec<_> = choices.collect();
-        // Over what comes after it, which would cover it if not.
-        deferred(
-            div()
-                .absolute()
-                .top(px(32.))
-                .left_0()
-                .w_full()
-                .p_1()
-                .rounded_md()
-                .bg(theme::control())
-                .border_1()
-                .border_color(theme::control_on())
-                .shadow_lg()
-                .occlude()
-                .children(choices),
-        )
-    });
+    let menu = editor.is_open(id).then(|| menu(choices, cx));
     control()
         .debug_selector(move || id.to_owned())
         .relative()
@@ -130,11 +98,49 @@ pub(super) fn list(
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |editor, _, _, cx| editor.toggle(id, cx)),
+            cx.listener(move |editor, _, _, cx| editor.toggle(id.into(), cx)),
         )
         .child(chosen)
         .child(div().text_color(theme::dim()).child("⌄"))
         .children(menu)
+}
+
+/// What opens under a control, which has to be `relative`.
+pub(super) fn menu(choices: Vec<Choice>, cx: &Context<Editor>) -> impl IntoElement + use<> {
+    let choices = choices.into_iter().map(|choice| {
+        let option = div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .hover(|style| style.bg(theme::control_on()))
+            .child(choice.name.clone());
+        let option = if choice.is_on {
+            option.text_color(theme::selected())
+        } else {
+            option
+        };
+        choice.listen(option, cx)
+    });
+    popover(choices.collect())
+}
+
+/// It goes over what comes after it, which would cover it if not.
+pub(super) fn popover(rows: Vec<Div>) -> impl IntoElement + use<> {
+    deferred(
+        div()
+            .absolute()
+            .top(px(32.))
+            .left_0()
+            .w_full()
+            .p_1()
+            .rounded_md()
+            .bg(theme::control())
+            .border_1()
+            .border_color(theme::control_on())
+            .shadow_lg()
+            .occlude()
+            .children(rows),
+    )
 }
 
 /// Where a value is written. The hint says what it is when there is no other name at its side.
@@ -220,7 +226,7 @@ pub(super) fn field(
         .children(clear)
 }
 
-fn control() -> Div {
+pub(super) fn control() -> Div {
     div()
         .flex_1()
         .min_w_0()

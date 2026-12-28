@@ -1406,7 +1406,7 @@ fn tokens(ty: &impl ToTokens) -> String {
 }
 
 /// `focus_visible` from `FocusVisible`.
-fn snake(name: &str) -> String {
+pub(crate) fn snake(name: &str) -> String {
     let mut snake = String::new();
     for c in name.chars() {
         if c.is_uppercase() && !snake.is_empty() {

@@ -5,7 +5,7 @@ use gpui_ve::{
     Absolute, Cell, Color, Component, Content, Grid, Layout, Length, Node, Place, StyleValue, Text,
 };
 
-use crate::{screen, style};
+use crate::{data, screen, style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Property {
@@ -122,6 +122,13 @@ impl Property {
     }
 
     pub(crate) fn read_node(self, node: &Node) -> Option<String> {
+        // What it is worth is not known.
+        if self
+            .method()
+            .is_some_and(|method| data::in_style(node, method).is_some())
+        {
+            return None;
+        }
         let place = match &node.place {
             Some(Place::Absolute(place)) => place.clone(),
             _ => Absolute::default(),

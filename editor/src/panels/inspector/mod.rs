@@ -1,5 +1,6 @@
 //! What the selected node says, in sections, and how to change it.
 
+mod data;
 mod layout;
 mod position;
 mod states;
@@ -12,9 +13,9 @@ use gpui::{
 use gpui_ve::{Condition, Content, Input, Length, Method, Node, StyleValue};
 
 use crate::canvas::notes;
+use crate::data::visible;
 use crate::document::Document;
 use crate::editor::Editor;
-use crate::panels::controls::field;
 use crate::property::Property;
 use crate::ui::{panel_title, row, section};
 use crate::{screen, theme};
@@ -109,7 +110,7 @@ fn of_text(content: Option<&Content>, editor: &Editor, cx: &Context<Editor>) -> 
     let what = match content {
         Some(Content::Property(name)) => hint(format!("It is the property `{name}` of the view.")),
         Some(Content::Slot(name)) => hint(format!("It is what is put in `{name}`.")),
-        _ => row("Says").child(field(Property::Text, "", editor, cx)),
+        _ => data::property("Says", Property::Text, "", editor, cx),
     };
     let style = hint("Its size and its color are of the element it is in.".into());
     vec![section("Text").child(what).child(style)]
@@ -147,7 +148,9 @@ fn read_only(node: &Node) -> Vec<Div> {
     if !others.is_empty() {
         sections.push(section("Other styles").children(others));
     }
-    for rule in node.style.iter().filter(|rule| !rule.conditions.is_empty()) {
+    // The one that says whether it is seen has its own control.
+    let rules = node.style.iter().filter(|rule| visible(rule).is_none());
+    for rule in rules.filter(|rule| !rule.conditions.is_empty()) {
         let title = conditions(&rule.conditions);
         let calls = rule.apply.iter().flat_map(calls);
         sections.push(section(format!("Styles {title}")).children(calls));
@@ -170,6 +173,7 @@ fn calls(method: &Method) -> Vec<Div> {
             StyleValue::Length(Length::Auto) => "auto".into(),
             StyleValue::Theme(value) => value.theme.clone(),
             StyleValue::Text(value) => value.text.clone(),
+            StyleValue::Data(value) => format!("{{{}}}", value.data),
             StyleValue::Color(value) => value.clone(),
         };
         row(name).child(SharedString::from(text))
@@ -179,6 +183,10 @@ fn calls(method: &Method) -> Vec<Div> {
 
 fn conditions(conditions: &[Condition]) -> String {
     let texts = conditions.iter().map(|condition| match condition {
+        Condition::Data(data) => format!("if {data}"),
+        Condition::Not(other) => {
+            format!("not {}", self::conditions(std::slice::from_ref(&**other)))
+        }
         Condition::Is(name, value) => format!("if {name} is {value}"),
         Condition::Has(name) => format!("if it has {name}"),
         Condition::State(name) => format!("in the state {name}"),

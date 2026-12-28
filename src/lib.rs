@@ -19,7 +19,7 @@ mod measure;
 mod read;
 mod states;
 
-pub use body::{Condition, Content, Input, Method, Node, StyleRule, StyleValue, Text, Theme};
+pub use body::{Condition, Content, Data, Input, Method, Node, StyleRule, StyleValue, Text, Theme};
 pub use check::Problem;
 pub use code::{Code, Write};
 pub use color::Color;
@@ -28,7 +28,7 @@ pub use edit::Destination;
 pub use layout::{Absolute, Align, Call, Cell, Direction, Flex, Grid, Justify, Layout, Place};
 pub use measure::{Duration, LENGTH_METHODS, Length, Unit, units_of};
 pub use read::{Skipped, read};
-pub use states::{StateType, States, Variant, state_types};
+pub use states::{DataType, Field, StateType, States, Variant, state_types};
 
 use std::collections::BTreeMap;
 

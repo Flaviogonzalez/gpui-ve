@@ -56,6 +56,8 @@ pub enum Content {
     Text(String),
     /// The text in a property.
     Property(String),
+    /// Data of the state it is in, by its path from the variant: `user.name`.
+    Data(String),
     /// Whatever the user put in a slot of the component this body belongs to.
     Slot(String),
 }
@@ -77,6 +79,10 @@ pub enum Condition {
     Has(String),
     /// The view is in this state, which is a variant of [`Component::states`](crate::Component::states).
     State(String),
+    /// This data of the state is true, by its path: `user.is_admin`.
+    Data(String),
+    /// The other one doesn't hold.
+    Not(Box<Condition>),
     Hover,
     Active,
     /// Focused with the keyboard.
@@ -99,6 +105,7 @@ pub enum StyleValue {
     Number(#[serde(serialize_with = "crate::measure::number")] f64),
     Length(Length),
     Theme(Theme),
+    Data(Data),
     Text(Text),
     /// A color, such as `#ffffff`.
     Color(String),
@@ -109,6 +116,13 @@ pub enum StyleValue {
 #[serde(deny_unknown_fields)]
 pub struct Text {
     pub text: String,
+}
+
+/// Data of the state it is in, by its path from the variant: `{"data": "user.color"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Data {
+    pub data: String,
 }
 
 /// A value of the theme, by its name in [`Catalog::theme`](crate::Catalog::theme).

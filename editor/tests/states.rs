@@ -7,7 +7,7 @@ use gpui::{
     Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
     size,
 };
-use gpui_ve::{Component, Content, Node};
+use gpui_ve::{Component, Content, DataType, Node};
 use gpui_ve_editor::{Document, Editor, Look};
 use serde_json::{from_value, json};
 
@@ -128,6 +128,7 @@ fn tree(view: &View, cx: &mut VisualTestContext) -> String {
         let children = node.children().iter().map(|content| match content {
             Content::Node(node) => format!("{}({})", node.state().unwrap_or(""), text(node)),
             Content::Text(text) => text.clone(),
+            Content::Data(data) => format!("{{{data}}}"),
             _ => unreachable!(),
         });
         children.collect::<Vec<_>>().join(" ")
@@ -290,6 +291,15 @@ fn the_screens_follow_the_code(cx: &mut TestAppContext) {
             states.collect::<Vec<_>>().join(" ")
         })
     };
+    // Half written, it says so and nothing changes.
+    project.write("enum Profile { Loading, Done(User");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    let error = view
+        .1
+        .read_with(cx, |document, _| document.state_error().map(str::to_owned));
+    assert!(error.unwrap().contains("is not Rust"));
     // Its design is not lost.
     assert_eq!(states(cx), "Loading Done Failed Empty Ready!");
     look(&view.0, cx);
@@ -310,4 +320,143 @@ fn the_screens_follow_the_code(cx: &mut TestAppContext) {
     assert!(!saved.states()[0].is_gone && !saved.is_changed());
     let json = fs::read_to_string(project.view()).unwrap();
     assert!(!json.contains("Loading"), "only what is designed is saved");
+}
+
+#[gpui::test]
+fn a_text_shows_the_data_of_its_state(cx: &mut TestAppContext) {
+    let code = |field: &str| {
+        format!(
+            "struct User {{ pub {field}: String }} enum Profile {{ Loading, Ready(User), Failed }}"
+        )
+    };
+    let project = Project::new("data", &code("name"));
+    let (view, cx) = open(&project, true, cx);
+    mark(cx);
+    // In all the states there is no data.
+    cx.simulate_keystrokes("t");
+    click(at(1, 100., 20.), cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    press("Says data", cx);
+    assert!(cx.debug_bounds("user.name").is_none());
+    cx.simulate_keystrokes("t");
+    click(at(1, 150., 70.), cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    press("Says data", cx);
+    press("user.name", cx);
+    let selected = view.1.read_with(cx, |document, _| {
+        document.selected().map(<[usize]>::to_vec).unwrap()
+    });
+    let error = |cx: &mut VisualTestContext| {
+        view.1
+            .read_with(cx, |document, _| document.data_error(&selected))
+    };
+    assert!(tree(&view, cx).contains("Ready({user.name})"));
+    assert_eq!(error(cx), None);
+    cx.simulate_keystrokes("secondary-s");
+    let saved = Document::open(project.view()).unwrap();
+    assert_eq!(saved.data(&selected, DataType::Text), ["user.name"]);
+    assert_eq!(saved.data_error(&selected), None);
+
+    // The code changes, and only what is not there any more is said.
+    let refresh = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    project.write(&code("full_name"));
+    refresh(cx);
+    assert_eq!(error(cx).unwrap(), "There is no text user.name in Ready");
+    press("Says data", cx);
+    press("user.full_name", cx);
+    assert_eq!(error(cx), None);
+
+    // Another state doesn't have it, and what is in all of them either.
+    view.1.update(cx, |document, _| {
+        assert!(document.edit(|component, _| component.copy_state("Ready", "Failed")));
+        let copy = document.node(&[0, 1]).unwrap().children().len() - 1;
+        let error = document
+            .data_error(&[0, 1, copy, 0])
+            .or(document.data_error(&[0, 1, copy - 1, 0]));
+        assert_eq!(error.unwrap(), "There is no text user.full_name in Failed");
+        document.select(Some(vec![0, 1]));
+        document.show_screen(1);
+        assert!(document.edit(|component, path| component.set_by_state(path, false, "Ready")));
+        let error = document.data_error(&selected).unwrap();
+        assert!(error.contains("this is in all"), "{error}");
+    });
+}
+
+#[gpui::test]
+fn a_property_takes_data_of_its_type(cx: &mut TestAppContext) {
+    let code = |tint: &str| {
+        format!(
+            "struct User {{ pub name: String, pub is_admin: bool, pub fade: f32, pub tint: {tint} }}
+            enum Profile {{ Loading, Ready(User), Failed }}"
+        )
+    };
+    let project = Project::new("types", &code("Hsla"));
+    let (view, cx) = open(&project, true, cx);
+    mark(cx);
+    let path = [0, 1, 0];
+    let style = |cx: &mut VisualTestContext| {
+        view.1.read_with(cx, |document, _| {
+            serde_json::to_value(&document.node(&path).unwrap().style).unwrap()
+        })
+    };
+    let before = style(cx);
+    // What is in all of them can't have any.
+    click(at(1, 100., 20.), cx);
+    press("Fill data", cx);
+    assert!(cx.debug_bounds("user.tint").is_none());
+    click(at(1, 100., 70.), cx);
+    press("Fill field", cx);
+    cx.simulate_input("ff0000");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    press("Fill data", cx);
+    for other in ["user.name", "user.is_admin", "user.fade"] {
+        assert!(cx.debug_bounds(other).is_none(), "{other}");
+    }
+    press("user.tint", cx);
+    press("Opacity data", cx);
+    press("user.fade", cx);
+    press("Visible data", cx);
+    press("user.is_admin", cx);
+    let size = json!({ "h": { "px": 60 } });
+    let connected = json!([
+        { "apply": ["flex_none", size, { "bg": { "data": "user.tint" } }, { "opacity": { "data": "user.fade" } }] },
+        { "if": [{ "not": { "data": "user.is_admin" } }], "apply": ["invisible"] },
+    ]);
+    assert_eq!(style(cx), connected);
+    // There is no value to write over, and changing something else leaves them.
+    assert!(cx.debug_bounds("Fill field").is_none());
+    press("Width field", cx);
+    cx.simulate_input("50");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(style(cx).to_string().matches("data").count(), 3);
+    cx.simulate_keystrokes("secondary-z");
+    assert_eq!(style(cx), connected);
+    cx.simulate_keystrokes("secondary-s");
+    let saved = Document::open(project.view()).unwrap();
+    assert_eq!(saved.data_error(&path), None);
+
+    // The same name with another type is not the same data.
+    project.write(&code("String"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    let error = view
+        .1
+        .read_with(cx, |document, _| document.data_error(&path));
+    assert_eq!(error.unwrap(), "There is no color user.tint in Ready");
+    for name in [
+        "Fill disconnect",
+        "Opacity disconnect",
+        "Visible disconnect",
+    ] {
+        press(name, cx);
+    }
+    assert_eq!(style(cx), before);
 }

@@ -2,6 +2,7 @@
 //! it, also when it can't be reached in the canvas. What changes with the state of the view has a row
 //! for each one.
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -67,9 +68,11 @@ impl Tree<'_> {
             .rounded(px(2.))
             .border_1()
             .border_color(icon);
+        let is_lost = self.document.data_error(&path).is_some();
         let mut row = self
             .row(&path)
             .cursor_pointer()
+            .when(is_lost, |row| row.text_color(theme::error()))
             .child(icon)
             .child(SharedString::from(match path[..] {
                 [root] => {
@@ -146,13 +149,15 @@ impl Tree<'_> {
                     continue;
                 }
                 Content::Text(text) => text.clone(),
-                Content::Property(name) => format!("{{{name}}}"),
+                Content::Property(name) | Content::Data(name) => format!("{{{name}}}"),
                 Content::Slot(name) => format!("slot {name}"),
             };
             let row = self
                 .row(&path)
                 .cursor_pointer()
-                .text_color(if self.document.selected() == Some(&path) {
+                .text_color(if self.document.data_error(&path).is_some() {
+                    theme::error()
+                } else if self.document.selected() == Some(&path) {
                     theme::text()
                 } else {
                     theme::dim()

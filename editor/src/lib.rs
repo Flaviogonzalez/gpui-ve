@@ -7,6 +7,7 @@
 //! The canvas and the panels don't know each other. They read the document and change it.
 
 mod canvas;
+mod data;
 mod document;
 mod editor;
 mod panels;

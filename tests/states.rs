@@ -1,6 +1,6 @@
 //! The states of a view: reading them, and what a body has in each one.
 
-use gpui_ve::{Catalog, Component, Content, Node, state_types};
+use gpui_ve::{Catalog, Component, Content, DataType, Node, state_types};
 use serde_json::{Value, from_value, json};
 
 #[test]
@@ -27,7 +27,7 @@ fn it_reads_the_types_that_have_states() {
                 let fields = variant
                     .fields
                     .iter()
-                    .map(|(name, ty)| format!("{name}: {ty}"));
+                    .map(|field| format!("{}: {}", field.name, field.ty));
                 format!(
                     "{}({})",
                     variant.name,
@@ -40,13 +40,58 @@ fn it_reads_the_types_that_have_states() {
     assert_eq!(
         read,
         [
-            "Profile = Loading() | Ready(0: User, 1: Vec<Option<u32>>) \
+            "Profile = Loading() | Ready(user: User, vec: Vec<Option<u32>>) \
              | Failed(why: std::io::Error, text: &'static str)",
-            "Saved = Ok(0: ()) | Err(0: SaveError)",
-            "Found = Some(0: super::User) | None()",
+            "Saved = Ok(value: ()) | Err(save_error: SaveError)",
+            "Found = Some(user: super::User) | None()",
         ]
     );
     assert!(state_types("enum {").is_err());
+}
+
+#[test]
+fn data_is_used_as_what_it_is() {
+    let types = state_types(
+        r#"
+        struct User { pub name: String, password: String, pub team: Arc<Team>, pub born: Date }
+        struct Team { pub name: &'static str, pub size: usize, pub owner: Box<User> }
+        enum Profile {
+            Ready(User, User, u32, String),
+            Failed { code: i32, type_: Kind },
+            Typed(Type),
+        }
+        "#,
+    )
+    .unwrap();
+    let texts: Vec<_> = types[0]
+        .variants
+        .iter()
+        .map(|it| it.data(DataType::Text))
+        .collect();
+    let of_user = |user: &str| {
+        let names = ["name", "team.name", "team.size"];
+        names.map(|name| format!("{user}.{name}"))
+    };
+    let mut ready = [of_user("user"), of_user("user2")].concat();
+    ready.extend(["value".into(), "value2".into()]);
+    assert_eq!(texts, [ready, vec!["code".into()], vec![]]);
+    assert_eq!(types[0].variants[2].fields[0].name, "value");
+    let password = &types[0].variants[0].fields[0].fields[1];
+    assert!(password.is_private && !password.types.is_empty());
+
+    let types = state_types(
+        r#"
+        struct Rgba(u8);
+        struct User { pub is_admin: bool, pub fade: f32, pub age: f64, pub tint: gpui::Hsla, pub own: Rgba }
+        enum Profile { Ready(&'static User) }
+        "#,
+    )
+    .unwrap();
+    let data = |ty| types[0].variants[0].data(ty).join(" ");
+    assert_eq!(data(DataType::Text), "user.is_admin user.fade user.age");
+    assert_eq!(data(DataType::Bool), "user.is_admin");
+    assert_eq!(data(DataType::Number), "user.fade");
+    assert_eq!(data(DataType::Color), "user.tint");
 }
 
 fn view(body: Value, states: bool) -> Component {
@@ -124,6 +169,18 @@ fn what_is_of_a_state_goes_in_what_changes_with_it() {
         within(true, json!([{ "node": good }])),
         true,
         "already does",
+    );
+    let hidden = json!([{ "if": [{ "not": { "data": "user.is_admin" } }], "apply": ["invisible", { "bg": { "data": "user.tint" } }] }]);
+    let data = json!({ "element": "div", "if": [{ "state": "Ready" }], "style": hidden });
+    assert_eq!(
+        problems(&view(within(true, json!([{ "node": data }])), true)),
+        [""; 0]
+    );
+    let but_one = json!({ "element": "div", "if": [{ "not": { "state": "Ready" } }] });
+    has(
+        within(true, json!([{ "node": but_one }])),
+        true,
+        "all the states but one",
     );
     let twice = json!({ "element": "div", "if": [{ "state": "A" }, { "state": "B" }] });
     has(within(true, json!([{ "node": twice }])), true, "two states");

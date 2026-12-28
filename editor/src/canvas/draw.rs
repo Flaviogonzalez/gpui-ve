@@ -6,7 +6,9 @@ use gpui::{AnyElement, Axis, Div, IntoElement, ParentElement, SharedString, Styl
 use gpui_ve::{Component, Condition, Content, Grid, Kind, Layout, Node, Place, StyleValue};
 use serde_json::Value;
 
+use super::Shown;
 use super::track::Areas;
+use crate::document::Path;
 use crate::{style, theme};
 
 /// What could not be drawn as it is described.
@@ -15,17 +17,18 @@ pub type Notes = BTreeSet<String>;
 /// A component at rest, with the default value of each property. While the button of the mouse is
 /// down it also finds out what is needed to know where a node can be dropped.
 pub(super) fn draw(
-    component: &Component,
-    root: usize,
-    state: Option<&str>,
+    shown: &Shown,
+    lost: &[(Path, String)],
     areas: &Areas,
     zoom: f32,
     is_pressed: bool,
     dragged: Option<&[usize]>,
 ) -> Option<AnyElement> {
+    let component = shown.component;
     let mut drawing = Drawing {
         component,
-        state,
+        state: shown.state.map(|state| &state.name[..]),
+        lost,
         is_ghost: false,
         areas,
         zoom,
@@ -34,7 +37,7 @@ pub(super) fn draw(
         notes: Notes::new(),
     };
     let body = component.body.as_ref()?;
-    Some(drawing.node(body, &[root]))
+    Some(drawing.node(body, &[shown.root]))
 }
 
 pub fn notes(component: &Component) -> Notes {
@@ -42,6 +45,7 @@ pub fn notes(component: &Component) -> Notes {
         component,
         // All of them.
         state: None,
+        lost: &[],
         is_ghost: false,
         areas: &Areas::default(),
         zoom: 1.,
@@ -58,6 +62,8 @@ pub fn notes(component: &Component) -> Notes {
 struct Drawing<'a> {
     component: &'a Component,
     state: Option<&'a str>,
+    /// The data that is not there, with what uses it.
+    lost: &'a [(Path, String)],
     /// It takes its space, and it is not seen.
     is_ghost: bool,
     areas: &'a Areas,
@@ -79,15 +85,15 @@ impl<'a> Drawing<'a> {
         };
 
         for (name, value) in node.layout.iter().flat_map(|layout| layout.calls()) {
-            self.style(&mut element, name, value.as_ref());
+            self.style(&mut element, path, name, value.as_ref());
         }
         for (name, value) in node.place.iter().flat_map(|place| place.calls()) {
-            self.style(&mut element, name, value.as_ref());
+            self.style(&mut element, path, name, value.as_ref());
         }
         for rule in &node.style {
             if self.holds(&rule.conditions) {
                 for (name, value) in rule.apply.iter().flat_map(|method| method.calls()) {
-                    self.style(&mut element, name, value);
+                    self.style(&mut element, path, name, value);
                 }
             }
         }
@@ -133,6 +139,7 @@ impl<'a> Drawing<'a> {
                 };
                 SharedString::from(text)
             }
+            Content::Data(data) => SharedString::from(format!("{{{data}}}")),
             Content::Slot(name) => {
                 let slot = {
                     let mut slot = placeholder(name);
@@ -144,6 +151,10 @@ impl<'a> Drawing<'a> {
         };
         if self.is_ghost {
             return Some(text.into_any_element());
+        }
+        if self.lost.iter().any(|(lost, _)| lost == path) {
+            let text = div().text_color(theme::error()).child(text);
+            return Some(self.areas.track_text(text, path).into_any_element());
         }
         Some(self.areas.track_text(text, path).into_any_element())
     }
@@ -186,7 +197,18 @@ impl<'a> Drawing<'a> {
         element.child(box_)
     }
 
-    fn style(&mut self, element: &mut Div, name: &str, value: Option<&StyleValue>) {
+    fn style(&mut self, element: &mut Div, path: &[usize], name: &str, value: Option<&StyleValue>) {
+        if let Some(StyleValue::Data(data)) = value
+            && self
+                .lost
+                .iter()
+                .any(|(lost, name)| lost == path && *name == data.data)
+            && let Some(style) =
+                style::with_data(element.style().clone(), name, theme::error().into())
+        {
+            *element.style() = style;
+            return;
+        }
         match style::apply(element.style().clone(), name, value) {
             Ok(style) => *element.style() = style,
             Err(note) => {
@@ -201,6 +223,9 @@ impl<'a> Drawing<'a> {
             Condition::Is(name, value) => self.default(name) == Some(value),
             Condition::Has(name) => self.default(name).is_some(),
             Condition::State(name) => self.state.is_none_or(|state| state == name),
+            // It is not known, and what is being made has to be seen.
+            Condition::Data(_) => true,
+            Condition::Not(other) => !self.holds(std::slice::from_ref(&**other)),
             Condition::Hover | Condition::Active | Condition::FocusVisible => false,
         })
     }

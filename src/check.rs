@@ -392,6 +392,13 @@ fn check_node(
 
     let rules = node.style.iter().flat_map(|rule| &rule.conditions);
     for condition in node.conditions.iter().chain(rules) {
+        let mut condition = condition;
+        while let Condition::Not(other) = condition {
+            condition = other;
+            if matches!(condition, Condition::State(_)) {
+                report("something is of all the states but one, and it can only be of one".into());
+            }
+        }
         match condition {
             Condition::Is(name, value) => match owner.property(name).map(|p| &p.kind) {
                 Some(Kind::Value { ty, .. }) if ty.accepts(value) => {}
@@ -472,7 +479,8 @@ fn check_content(
 ) {
     match content {
         Content::Node(node) => check_node(catalog, owner, node, container, report),
-        Content::Text(_) => {}
+        // Whether it is there is said by the user's code, which is not known here.
+        Content::Text(_) | Content::Data(_) => {}
         Content::Property(name) => {
             let is_text = owner
                 .property(name)
