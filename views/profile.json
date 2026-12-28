@@ -1,0 +1,63 @@
+{
+  "name": "Profile",
+  "properties": [
+    { "name": "name", "kind": "value", "type": "text", "default": "Ada Lovelace" }
+  ],
+  "body": {
+    "element": "div",
+    "layout": { "flex": { "direction": "column", "gap_x": { "px": 16 }, "gap_y": { "px": 16 } } },
+    "style": [{ "apply": ["size_full", { "p": { "px": 24 } }, { "bg": "#f1f5f9" }, { "text_color": "#0f172a" }] }],
+    "slots": { "children": [
+      { "node": {
+        "element": "div",
+        "layout": { "flex": { "justify": "between", "align": "center" } },
+        "style": [{ "apply": [{ "p": { "px": 16 } }, { "bg": "#ffffff" }, { "rounded": { "px": 12 } }, "shadow_sm"] }],
+        "slots": { "children": [
+          { "node": {
+            "element": "div",
+            "layout": { "flex": { "direction": "column" } },
+            "slots": { "children": [
+              { "node": { "element": "div", "style": [{ "apply": ["text_xl", { "font_weight": 700 }] }], "slots": { "children": [{ "property": "name" }] } } },
+              { "node": { "element": "div", "style": [{ "apply": ["text_sm", { "text_color": "#64748b" }] }], "slots": { "children": [{ "text": "Flex: the texts to the left, the badge to the right" }] } } }
+            ] }
+          } },
+          { "node": {
+            "element": "div",
+            "style": [{ "apply": [{ "px": { "px": 12 } }, { "py": { "px": 4 } }, { "bg": "#4f46e5" }, { "text_color": "#ffffff" }, "rounded_full", "text_sm"] }],
+            "slots": { "children": [{ "text": "Active" }] }
+          } }
+        ] }
+      } },
+      { "node": {
+        "element": "div",
+        "layout": { "grid": { "columns": 3, "gap_x": { "px": 16 }, "gap_y": { "px": 16 } } },
+        "slots": { "children": [
+          { "node": {
+            "element": "div",
+            "place": { "cell": { "column_span": 2 } },
+            "style": [{ "apply": [{ "h": { "px": 120 } }, { "p": { "px": 16 } }, { "bg": "#c7d2fe" }, { "rounded": { "px": 12 } }] }],
+            "slots": { "children": [{ "text": "Grid: two columns" }] }
+          } },
+          { "node": {
+            "element": "div",
+            "style": [{ "apply": [{ "h": { "px": 120 } }, { "p": { "px": 16 } }, { "bg": "#a5b4fc" }, { "rounded": { "px": 12 } }] }],
+            "slots": { "children": [{ "text": "One column" }] }
+          } },
+          { "node": {
+            "element": "div",
+            "place": { "cell": { "column_span": 3 } },
+            "style": [{ "apply": [{ "h": { "px": 120 } }, { "p": { "px": 16 } }, { "bg": "#e0e7ff" }, { "rounded": { "px": 12 } }] }],
+            "slots": { "children": [
+              { "text": "Block, with a box in the corner" },
+              { "node": {
+                "element": "div",
+                "place": { "absolute": { "right": { "px": 12 }, "bottom": { "px": 12 } } },
+                "style": [{ "apply": [{ "size": { "px": 40 } }, { "bg": "#4f46e5" }, { "rounded": { "px": 8 } }] }]
+              } }
+            ] }
+          } }
+        ] }
+      } }
+    ] }
+  }
+}

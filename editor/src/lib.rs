@@ -1,0 +1,22 @@
+//! The visual editor.
+//!
+//! - [`Document`] is what is being edited: the view, its file and what is selected.
+//! - [`Canvas`] draws it and lets it be changed with the mouse.
+//! - `panels` show the rest of it around the canvas, and [`Editor`] puts all together.
+//!
+//! The canvas and the panels don't know each other. They read the document and change it.
+
+mod canvas;
+mod document;
+mod editor;
+mod panels;
+mod property;
+mod screen;
+mod style;
+mod theme;
+mod ui;
+
+pub use canvas::{Area, Canvas, Guide, Look, Notes, Target, describe, notes};
+pub use document::{Document, Path};
+pub use editor::Editor;
+pub use property::Property;

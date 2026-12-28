@@ -90,7 +90,7 @@ pub enum Method {
 #[serde(untagged)]
 pub enum StyleValue {
     /// For what has no unit, such as the opacity.
-    Number(f64),
+    Number(#[serde(serialize_with = "crate::measure::number")] f64),
     Length(Length),
     Theme(Theme),
     /// A color, such as `#ffffff`.
@@ -109,7 +109,7 @@ pub struct Theme {
 
 impl Method {
     /// The name of each method, with its value if it takes one.
-    pub(crate) fn calls(&self) -> Vec<(&str, Option<&StyleValue>)> {
+    pub fn calls(&self) -> Vec<(&str, Option<&StyleValue>)> {
         match self {
             Method::Plain(name) => vec![(name, None)],
             Method::With(values) => values

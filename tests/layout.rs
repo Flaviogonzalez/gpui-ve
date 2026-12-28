@@ -71,14 +71,14 @@ fn the_span_of_a_cell_is_written_before_its_start() {
 fn a_view_with_every_layout_is_right_and_survives_being_written() {
     let body = json!({
         "element": "div",
-        "layout": { "grid": { "columns": 3, "rows": 2, "gap_x": { "px": 8.0 } } },
-        "style": [{ "apply": [{ "w": "auto" }, { "p": { "px": 12.0 } }, { "opacity": 0.5 }] }],
+        "layout": { "grid": { "columns": 3, "rows": 2, "gap_x": { "px": 8 } } },
+        "style": [{ "apply": [{ "w": "auto" }, { "p": { "px": 12 } }, { "opacity": 0.5 }] }],
         "slots": { "children": [
             { "node": { "element": "div", "place": { "cell": { "column": 2, "column_span": 2 } } } },
             { "node": {
                 "element": "div",
                 "layout": { "flex": { "direction": "column" } },
-                "place": { "absolute": { "right": { "px": 4.0 } } },
+                "place": { "absolute": { "right": { "px": 4 } } },
             } },
         ] },
     });

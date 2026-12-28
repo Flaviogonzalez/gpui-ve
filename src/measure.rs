@@ -1,16 +1,16 @@
 //! Lengths and durations, which are numbers that mean nothing without their unit.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// `{"px": 200}`, `{"rem": 1.5}`, `{"relative": 0.5}` or `"auto"`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Length {
-    Px(f64),
+    Px(#[serde(serialize_with = "number")] f64),
     /// Times the size of the root font.
-    Rem(f64),
+    Rem(#[serde(serialize_with = "number")] f64),
     /// A fraction of the parent: `0.5` is half of it.
-    Relative(f64),
+    Relative(#[serde(serialize_with = "number")] f64),
     /// Decided by the layout.
     Auto,
 }
@@ -29,6 +29,16 @@ pub enum Unit {
 #[serde(rename_all = "snake_case")]
 pub enum Duration {
     Ms(u64),
+}
+
+/// Writes `16` and not `16.0`, so a file that is saved doesn't change what nobody touched.
+pub(crate) fn number<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    let whole = *value as i64;
+    if whole as f64 == *value {
+        serializer.serialize_i64(whole)
+    } else {
+        serializer.serialize_f64(*value)
+    }
 }
 
 impl Unit {

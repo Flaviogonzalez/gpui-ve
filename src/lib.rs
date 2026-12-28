@@ -13,6 +13,7 @@ mod check;
 mod code;
 mod color;
 mod contract;
+mod edit;
 mod layout;
 mod measure;
 mod read;
@@ -22,7 +23,8 @@ pub use check::Problem;
 pub use code::{Code, Write};
 pub use color::Color;
 pub use contract::{Argument, Kind, Property, Type};
-pub use layout::{Absolute, Align, Cell, Direction, Flex, Grid, Justify, Layout, Place};
+pub use edit::Destination;
+pub use layout::{Absolute, Align, Call, Cell, Direction, Flex, Grid, Justify, Layout, Place};
 pub use measure::{Duration, LENGTH_METHODS, Length, Unit, units_of};
 pub use read::{Skipped, read};
 
@@ -53,6 +55,9 @@ pub struct Component {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub properties: Vec<Property>,
+    /// The window a view is made for. It is only for a view made in the editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
     /// What a handler can ask the component to do, such as `open`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
@@ -62,6 +67,14 @@ pub struct Component {
     /// Missing in an opaque component: it can be used and exported, but not drawn from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Node>,
+}
+
+/// The size of a window, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Screen {
+    pub width: u16,
+    pub height: u16,
 }
 
 impl Catalog {

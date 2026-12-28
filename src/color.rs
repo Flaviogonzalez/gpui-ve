@@ -1,7 +1,8 @@
 //! A color, as it is written in a description: `#rrggbb`, or `#rrggbbaa` with its opacity.
 
+/// `0xrrggbbaa`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Color(u32);
+pub struct Color(pub u32);
 
 impl Color {
     pub fn parse(text: &str) -> Option<Self> {

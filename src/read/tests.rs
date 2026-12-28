@@ -72,7 +72,7 @@ fn a_measure_keeps_its_unit() {
         let property = &toast["properties"][index];
         (property["type"].clone(), property["default"].clone())
     };
-    assert_eq!(of(0), (json!({ "length": ["px"] }), json!({ "px": 320.0 })));
+    assert_eq!(of(0), (json!({ "length": ["px"] }), json!({ "px": 320 })));
     let units = json!({ "length": ["px", "rem", "relative", "auto"] });
     assert_eq!(of(1), (units, json!("auto")));
     assert_eq!(of(2), (json!("duration"), json!({ "ms": 5000 })));

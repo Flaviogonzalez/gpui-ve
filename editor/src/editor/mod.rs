@@ -1,0 +1,177 @@
+//! The window: the panels around the canvas, and what they ask for.
+
+mod keys;
+mod saving;
+
+use gpui::{
+    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Window, div, px,
+};
+use gpui_ve::{Component, Place};
+
+use crate::canvas::{Canvas, WriteText};
+use crate::document::Document;
+use crate::panels::{inspector, toolbar, tree};
+use crate::property::Property;
+use crate::theme;
+use keys::Writing;
+
+pub struct Editor {
+    document: Entity<Document>,
+    canvas: Entity<Canvas>,
+    focus: FocusHandle,
+    /// Why it could not be saved the last time.
+    error: Option<SharedString>,
+    /// It is asking what to do with what is not saved.
+    is_closing: bool,
+    writing: Option<Writing>,
+    /// The list that is open.
+    list: Option<&'static str>,
+    /// The one that was open when the button of the mouse went down.
+    closed: Option<&'static str>,
+}
+
+impl Editor {
+    pub fn new(document: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let document = cx.new(|_| document);
+        let canvas = cx.new(|cx| Canvas::new(document.clone(), cx));
+        cx.observe_in(&document, window, |editor, _, window, cx| {
+            editor.show_title(window, cx);
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&canvas, |editor, _, _: &WriteText, cx| {
+            let document = editor.document.read(cx);
+            let path = document.selected().unwrap_or_default();
+            if let Some(text) = Property::Text.read(document.component(), path) {
+                editor.write(Property::Text, text, cx);
+            }
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let editor = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            editor
+                .update(cx, |editor, cx| editor.can_close(window, cx))
+                .unwrap_or(true)
+        });
+        let editor = Self {
+            document,
+            canvas,
+            focus,
+            error: None,
+            is_closing: false,
+            writing: None,
+            list: None,
+            closed: None,
+        };
+        editor.show_title(window, cx);
+        editor
+    }
+
+    pub fn document(&self) -> &Entity<Document> {
+        &self.document
+    }
+
+    pub fn canvas(&self) -> &Entity<Canvas> {
+        &self.canvas
+    }
+
+    /// Why it could not be saved the last time.
+    pub(crate) fn error(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
+    /// Changes the selected node.
+    pub(crate) fn edit(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Component, &[usize]) -> Option<()>,
+    ) {
+        self.update(cx, |document| {
+            document.edit(change);
+        });
+    }
+
+    pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
+        self.update(cx, Document::undo);
+    }
+
+    pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
+        self.update(cx, Document::redo);
+    }
+
+    fn update(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Document)) {
+        self.document.update(cx, |document, cx| {
+            change(document);
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn is_open(&self, list: &str) -> bool {
+        self.list == Some(list)
+    }
+
+    /// The click that asks for it already closed the one that was open.
+    pub(crate) fn toggle(&mut self, list: &'static str, cx: &mut Context<Self>) {
+        self.list = (self.closed != Some(list)).then_some(list);
+        cx.notify();
+    }
+
+    /// Something in the list was chosen. That click doesn't get to the window, which is under it.
+    pub(crate) fn close_list(&mut self) {
+        self.list = None;
+    }
+
+    /// The width and the height of the selected node in the canvas.
+    pub(crate) fn size(&self, cx: &App) -> Option<[f32; 2]> {
+        let path = self.document.read(cx).selected()?;
+        self.canvas.read(cx).size(path)
+    }
+
+    /// The absolute place that leaves the selected node where it is.
+    pub(crate) fn absolute(&self, cx: &App) -> Option<Place> {
+        let path = self.document.read(cx).selected()?;
+        self.canvas.read(cx).absolute(path)
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The size and the color of the text are of each panel, so the view doesn't take them.
+        let panel = || {
+            div()
+                .flex_none()
+                .bg(theme::panel())
+                .border_color(theme::border())
+                .text_color(theme::text())
+                .text_size(px(12.))
+        };
+        let document = self.document.read(cx);
+        let layers = panel().w(px(256.)).border_r_1();
+        let properties = panel().w(px(300.)).border_l_1();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            // Before anything knows of the click: it finishes what is written and closes the list.
+            .capture_any_mouse_down(cx.listener(|editor, _, _, cx| {
+                editor.finish(cx);
+                editor.closed = editor.list.take();
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|editor, event, _, cx| editor.key(event, cx)))
+            .child(panel().border_b_1().child(toolbar(self, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(layers.child(tree(document, &self.document)))
+                    .child(div().flex_1().min_w_0().child(self.canvas.clone()))
+                    .child(properties.child(inspector(self, cx))),
+            )
+    }
+}

@@ -5,7 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Length;
+use crate::{Length, StyleValue};
+
+/// A style method of GPUI, with its value if it takes one.
+pub type Call = (&'static str, Option<StyleValue>);
 
 /// The layout of a `div`. Without one it is a block: its children go one below the other.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -142,90 +145,88 @@ impl Layout {
         }
     }
 
-    /// The GPUI methods that give a `div` this layout.
-    pub fn code(&self) -> String {
-        let mut code = match self {
-            Layout::Flex(flex) => flex.code(),
+    /// The GPUI methods that give a `div` this layout, in order.
+    pub fn calls(&self) -> Vec<Call> {
+        let mut calls = match self {
+            Layout::Flex(flex) => flex.calls(),
             Layout::Grid(grid) => {
-                let rows = grid.rows.map(|rows| format!(".grid_rows({rows})"));
-                format!(
-                    ".grid().grid_cols({}){}",
-                    grid.columns,
-                    rows.unwrap_or_default()
-                )
+                let mut calls = vec![("grid", None), number("grid_cols", grid.columns)];
+                calls.extend(grid.rows.map(|rows| number("grid_rows", rows)));
+                calls
             }
         };
         match self.gaps() {
-            [Some(x), Some(y)] if x == y => code += &format!(".gap({})", x.code()),
-            [x, y] => {
-                code += &length("gap_x", x);
-                code += &length("gap_y", y);
-            }
+            [Some(x), Some(y)] if x == y => calls.push(("gap", Some(StyleValue::Length(x)))),
+            [x, y] => calls.extend(lengths([("gap_x", x), ("gap_y", y)])),
         }
-        code
+        calls
+    }
+
+    /// The same as [`Layout::calls`], in Rust.
+    pub fn code(&self) -> String {
+        code(&self.calls())
     }
 }
 
 impl Flex {
-    fn code(&self) -> String {
+    fn calls(&self) -> Vec<Call> {
         let direction = match self.direction {
-            Direction::Row => "",
-            Direction::Column => ".flex_col()",
-            Direction::RowReverse => ".flex_row_reverse()",
-            Direction::ColumnReverse => ".flex_col_reverse()",
+            Direction::Row => None,
+            Direction::Column => Some("flex_col"),
+            Direction::RowReverse => Some("flex_row_reverse"),
+            Direction::ColumnReverse => Some("flex_col_reverse"),
         };
-        let wrap = if self.wrap { ".flex_wrap()" } else { "" };
-        let justify = match self.justify {
-            None => "",
-            Some(Justify::Start) => ".justify_start()",
-            Some(Justify::Center) => ".justify_center()",
-            Some(Justify::End) => ".justify_end()",
-            Some(Justify::Between) => ".justify_between()",
-            Some(Justify::Around) => ".justify_around()",
-            Some(Justify::Evenly) => ".justify_evenly()",
-        };
-        let align = match self.align {
-            None => "",
-            Some(Align::Start) => ".items_start()",
-            Some(Align::Center) => ".items_center()",
-            Some(Align::End) => ".items_end()",
-            Some(Align::Baseline) => ".items_baseline()",
-            Some(Align::Stretch) => ".items_stretch()",
-        };
-        format!(".flex(){direction}{wrap}{justify}{align}")
+        let wrap = self.wrap.then_some("flex_wrap");
+        let justify = self.justify.map(|justify| match justify {
+            Justify::Start => "justify_start",
+            Justify::Center => "justify_center",
+            Justify::End => "justify_end",
+            Justify::Between => "justify_between",
+            Justify::Around => "justify_around",
+            Justify::Evenly => "justify_evenly",
+        });
+        let align = self.align.map(|align| match align {
+            Align::Start => "items_start",
+            Align::Center => "items_center",
+            Align::End => "items_end",
+            Align::Baseline => "items_baseline",
+            Align::Stretch => "items_stretch",
+        });
+        [Some("flex"), direction, wrap, justify, align]
+            .into_iter()
+            .flatten()
+            .map(|name| (name, None))
+            .collect()
     }
 }
 
 impl Place {
-    /// The GPUI methods that put an element there.
-    pub fn code(&self) -> String {
+    /// The GPUI methods that put an element there, in order.
+    pub fn calls(&self) -> Vec<Call> {
+        let mut calls = Vec::new();
         match self {
+            // In GPUI the span also replaces the start, so it goes first.
             Place::Cell(cell) => {
-                let mut code = String::new();
-                for (name, start, span) in [
-                    ("col", cell.column, cell.column_span),
-                    ("row", cell.row, cell.row_span),
-                ] {
-                    // In GPUI the span also replaces the start, so it goes first.
-                    if span != 1 {
-                        code += &format!(".{name}_span({span})");
-                    }
-                    if let Some(start) = start {
-                        code += &format!(".{name}_start({start})");
-                    }
+                if cell.column_span != 1 {
+                    calls.push(number("col_span", cell.column_span));
                 }
-                code
+                calls.extend(cell.column.map(|start| number("col_start", start)));
+                if cell.row_span != 1 {
+                    calls.push(number("row_span", cell.row_span));
+                }
+                calls.extend(cell.row.map(|start| number("row_start", start)));
             }
-            Place::Absolute(place) => {
-                let sides = [
-                    length("top", place.top),
-                    length("right", place.right),
-                    length("bottom", place.bottom),
-                    length("left", place.left),
-                ];
-                format!(".absolute(){}", sides.concat())
+            Place::Absolute(_) => {
+                calls.push(("absolute", None));
+                calls.extend(lengths(self.sides()));
             }
         }
+        calls
+    }
+
+    /// The same as [`Place::calls`], in Rust.
+    pub fn code(&self) -> String {
+        code(&self.calls())
     }
 
     /// Its lengths, with the name of the side.
@@ -242,9 +243,25 @@ impl Place {
     }
 }
 
-fn length(method: &str, length: Option<Length>) -> String {
-    let code = length.map(|length| format!(".{method}({})", length.code()));
-    code.unwrap_or_default()
+fn number(name: &'static str, value: impl Into<f64>) -> Call {
+    (name, Some(StyleValue::Number(value.into())))
+}
+
+fn lengths<const N: usize>(
+    lengths: [(&'static str, Option<Length>); N],
+) -> impl Iterator<Item = Call> {
+    lengths
+        .into_iter()
+        .filter_map(|(name, length)| Some((name, Some(StyleValue::Length(length?)))))
+}
+
+fn code(calls: &[Call]) -> String {
+    let calls = calls.iter().map(|(name, value)| match value {
+        Some(StyleValue::Number(value)) => format!(".{name}({value})"),
+        Some(StyleValue::Length(value)) => format!(".{name}({})", value.code()),
+        _ => format!(".{name}()"),
+    });
+    calls.collect()
 }
 
 /// Whether a style method belongs in the layout of the node.

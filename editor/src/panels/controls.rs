@@ -1,0 +1,229 @@
+//! What changes the selected node: a field to write in, options, and a list of them.
+
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, Styled, deferred, div, px, rgba,
+};
+use gpui_ve::{Color, Component};
+
+use crate::editor::Editor;
+use crate::property::Property;
+use crate::theme;
+
+type Change = Rc<dyn Fn(&mut Component, &[usize]) -> Option<()>>;
+
+/// Something that can be chosen for the selected node.
+pub(super) struct Choice {
+    name: SharedString,
+    is_on: bool,
+    change: Change,
+}
+
+impl Choice {
+    pub fn new(
+        name: impl Into<SharedString>,
+        is_on: bool,
+        change: impl Fn(&mut Component, &[usize]) -> Option<()> + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            is_on,
+            change: Rc::new(change),
+        }
+    }
+
+    fn listen(self, element: Div, cx: &Context<Editor>) -> Div {
+        let change = self.change;
+        let name = self.name.to_string();
+        element
+            .debug_selector(move || name)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |editor, _, _, cx| {
+                    editor.close_list();
+                    editor.edit(cx, |component, path| change(component, path));
+                }),
+            )
+    }
+}
+
+/// A few options, all in sight.
+pub(super) fn options<const N: usize>(
+    choices: [Choice; N],
+    cx: &Context<Editor>,
+) -> impl IntoElement + use<N> {
+    let choices = choices.into_iter().map(|choice| {
+        let option = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .child(choice.name.clone());
+        let option = if choice.is_on {
+            option.bg(theme::control_on())
+        } else {
+            option.text_color(theme::dim())
+        };
+        choice.listen(option, cx)
+    });
+    let choices: Vec<_> = choices.collect();
+    control().p(px(2.)).children(choices)
+}
+
+/// A list of options that opens under the one that is chosen.
+pub(super) fn list(
+    id: &'static str,
+    choices: Vec<Choice>,
+    editor: &Editor,
+    cx: &Context<Editor>,
+) -> impl IntoElement + use<> {
+    let chosen = choices.iter().find(|choice| choice.is_on);
+    let chosen = chosen.map_or("Mixed".into(), |choice| choice.name.clone());
+    let menu = editor.is_open(id).then(|| {
+        let choices = choices.into_iter().map(|choice| {
+            let option = div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .hover(|style| style.bg(theme::control_on()))
+                .child(choice.name.clone());
+            let option = if choice.is_on {
+                option.text_color(theme::selected())
+            } else {
+                option
+            };
+            choice.listen(option, cx)
+        });
+        let choices: Vec<_> = choices.collect();
+        // Over what comes after it, which would cover it if not.
+        deferred(
+            div()
+                .absolute()
+                .top(px(32.))
+                .left_0()
+                .w_full()
+                .p_1()
+                .rounded_md()
+                .bg(theme::control())
+                .border_1()
+                .border_color(theme::control_on())
+                .shadow_lg()
+                .occlude()
+                .children(choices),
+        )
+    });
+    control()
+        .debug_selector(move || id.to_owned())
+        .relative()
+        .px_2()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |editor, _, _, cx| editor.toggle(id, cx)),
+        )
+        .child(chosen)
+        .child(div().text_color(theme::dim()).child("⌄"))
+        .children(menu)
+}
+
+/// Where a value is written. The hint says what it is when there is no other name at its side.
+pub(super) fn field(
+    property: Property,
+    hint: &'static str,
+    editor: &Editor,
+    cx: &Context<Editor>,
+) -> impl IntoElement + use<> {
+    let document = editor.document().read(cx);
+    let path = document.selected().unwrap_or_default();
+    let value = property.read(document.component(), path);
+    let swatch = value.as_deref().filter(|_| property.is_color());
+    let swatch = swatch.and_then(Color::parse).map(|color| {
+        div()
+            .size(px(18.))
+            .flex_none()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme::control_on())
+            .bg(rgba(color.0))
+    });
+    let clear = (property.is_color() && value.is_some()).then(|| {
+        div()
+            .flex_none()
+            .text_color(theme::dim())
+            .hover(|style| style.text_color(theme::text()))
+            .child("×")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |editor, _, _, cx| {
+                    cx.stop_propagation();
+                    editor.edit(cx, |component, path| property.write(component, path, ""));
+                }),
+            )
+    });
+    let text: AnyElement = match (editor.writing(property), &value) {
+        (Some((text, is_whole)), _) => {
+            let text = div().child(SharedString::from(text.to_owned()));
+            let text = if is_whole {
+                text.bg(theme::selected())
+            } else {
+                text
+            };
+            let caret = div().w(px(1.)).h(px(14.)).bg(theme::text());
+            div()
+                .flex()
+                .items_center()
+                .child(text)
+                .child(caret)
+                .into_any_element()
+        }
+        (None, Some(value)) => SharedString::from(value.clone()).into_any_element(),
+        (None, None) => div().text_color(theme::dim()).child("–").into_any_element(),
+    };
+    let field = control()
+        .debug_selector(move || format!("{property:?} field"))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .overflow_hidden()
+        .cursor_text()
+        .border_1()
+        .border_color(if editor.writing(property).is_some() {
+            theme::selected()
+        } else {
+            theme::control()
+        });
+    let current = value.unwrap_or_default();
+    field
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |editor, _, _, cx| editor.write(property, current.clone(), cx)),
+        )
+        .children(swatch)
+        .child(div().flex_1().min_w_0().overflow_hidden().child(text))
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(10.))
+                .text_color(theme::dim())
+                .child(hint),
+        )
+        .children(clear)
+}
+
+fn control() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h(px(30.))
+        .flex()
+        .whitespace_nowrap()
+        .rounded_md()
+        .bg(theme::control())
+}

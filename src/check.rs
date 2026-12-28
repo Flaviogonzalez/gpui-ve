@@ -43,6 +43,12 @@ impl Catalog {
                 report("there is another component with this name".into());
             }
             check_contract(component, false, &mut report);
+            if component
+                .screen
+                .is_some_and(|s| s.width == 0 || s.height == 0)
+            {
+                report("a screen can't be empty".into());
+            }
             if let Some(code) = &component.code {
                 check_code(component, code, &mut report);
             }
@@ -112,6 +118,7 @@ fn as_component(item: &[Property]) -> Component {
         name: String::new(),
         description: String::new(),
         properties: item.to_vec(),
+        screen: None,
         commands: Vec::new(),
         code: None,
         body: None,

@@ -42,6 +42,8 @@ A list of plain values, such as colors, has items with one property, `value`.
 
 `commands` are what a handler can ask of the component, such as `open`.
 
+A view made in the editor also has `screen`, the size in pixels of the window it is made for: `{"width": 1280, "height": 800}`. It is only for the editor, and the Rust of the view doesn't have it.
+
 The contract does not try to make the `Button` of two catalogs the same. What they share is the kinds, so a catalog keeps everything that is its own.
 
 ## Code

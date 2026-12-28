@@ -1,3 +1,6 @@
+[workspace]
+members = ["editor"]
+
 [package]
 name = "gpui-ve"
 version = "0.0.0"
