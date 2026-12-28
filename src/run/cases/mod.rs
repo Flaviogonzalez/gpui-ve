@@ -35,6 +35,7 @@ cases!(
     drops,
     format,
     hash,
+    io,
     items,
     iterators,
     later,

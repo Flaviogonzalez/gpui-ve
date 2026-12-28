@@ -99,6 +99,9 @@ impl<'a> Machine<'a> {
         let places = given.clone();
         // Without the first ones, so that nothing is counted twice.
         given = given.iter().map(Value::read).collect();
+        if let Some(value) = self.io_function(of_name, last, &places)? {
+            return Ok(value);
+        }
         if let Some(value) = self.counted(of_name, last, &places, &given)? {
             return Ok(value);
         }
@@ -169,7 +172,11 @@ impl<'a> Machine<'a> {
             (None, "write", [_, text]) => {
                 let to = places[0].clone();
                 let written = match to.read() {
-                    Value::Struct(_) => "write_str",
+                    read @ (Value::Struct(_) | Value::Variant(_))
+                        if self.own_function(&read, "write_str").is_some() =>
+                    {
+                        "write_str"
+                    }
                     _ => "write_fmt",
                 };
                 match self.method(to, written, vec![text.clone()], &ANY, &ANY)? {

@@ -21,6 +21,10 @@ impl<'a> Machine<'a> {
             Value::List(list) if is_place && !matches!(list.kind, Kind::Set | Kind::Sorted) => {
                 Value::items((0..list.len()).map(|index| item(list, index)))
             }
+            // `for it in &mut list[1..]`.
+            Value::List(list) if list.kind == Kind::View => {
+                Value::items((0..list.len()).map(|index| item(list, index)))
+            }
             Value::Map(map) => {
                 let entries = map.borrow().entries.clone();
                 Value::items(entries.into_iter().map(|(key, value)| {
@@ -158,6 +162,7 @@ impl<'a> Machine<'a> {
                 | Iter::Enumerate(..)
                 | Iter::Zip(..)
                 | Iter::Own(_)
+                | Iter::Read(..)
         );
         if back && is_forward {
             let mut all = VecDeque::new();
@@ -387,6 +392,7 @@ impl<'a> Machine<'a> {
                 }
                 Some(value)
             }
+            Iter::Read(from, part) => self.next_read(from, *part)?,
             Iter::Own(from) => {
                 let Some(function) = self.own_function(&from.read(), "next") else {
                     return Ok(None);
