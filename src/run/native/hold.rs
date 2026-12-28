@@ -10,7 +10,7 @@ use crate::run::{
 
 /// The types that are known as a [`Cell`].
 pub fn cell_of(name: &str) -> Option<&'static str> {
-    const CELLS: [&str; 24] = [
+    const CELLS: [&str; 25] = [
         "Cell",
         "RefCell",
         "UnsafeCell",
@@ -31,6 +31,7 @@ pub fn cell_of(name: &str) -> Option<&'static str> {
         "AtomicI32",
         "AtomicI64",
         "AtomicIsize",
+        "AtomicPtr",
         "LocalKey",
         "JoinHandle",
         "Channel",

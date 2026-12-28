@@ -15,8 +15,9 @@ use super::{
     gone::takes_all,
     index::Index,
     later::{Found, Rest},
+    memory::{Memory, pointee},
     native,
-    ty::{ANY, Float, Ty, Whole},
+    ty::{ANY, Float, POINTER, Ty, Whole},
     value::{At, Closure, Kind, Place, Range, Shared, Value, Values, item},
     wait::{Body, Code, Frame, Plan, Running, Task, Where},
 };
@@ -25,6 +26,13 @@ use crate::{Length, read::source::Name};
 /// More than any component needs. What goes on longer than this doesn't end, or waits for
 /// something that only happens when it runs.
 const STEPS: usize = 2_000_000;
+
+/// Where a place leads.
+enum Led<'a> {
+    /// To somewhere in the memory that the code asked for, as a type.
+    Far(i128, Ty),
+    Near(Value<'a>),
+}
 
 /// What goes on after an expression, when it is not the next one.
 pub enum Exit<'a> {
@@ -56,6 +64,10 @@ pub struct Machine<'a> {
     /// The `async` that is being followed, and what is known of each one.
     pub(super) running: Option<Running<'a>>,
     pub(super) plans: HashMap<Where, Rc<Plan>>,
+    /// What the pointers lead to.
+    pub(super) memory: Memory<'a>,
+    /// Whether a type says which parts of it are references.
+    pub(super) keeps_references: bool,
     pub(super) steps: usize,
     pub(super) depth: usize,
 }
@@ -72,6 +84,8 @@ impl<'a> Machine<'a> {
             kept: Vec::new(),
             running: None,
             plans: HashMap::new(),
+            memory: Memory::default(),
+            keeps_references: false,
             steps: 0,
             depth: 0,
         }
@@ -147,6 +161,8 @@ impl<'a> Machine<'a> {
             }
             Expr::Paren(it) => self.eval_as(&it.expr, at, want)?,
             Expr::Group(it) => self.eval_as(&it.expr, at, want)?,
+            Expr::RawAddr(it) => self.pointer_at(&it.expr, at, want)?,
+            Expr::Reference(it) if want.is(POINTER) => self.pointer_at(&it.expr, at, want)?,
             Expr::Reference(it) if it.mutability.is_some() => self.place(&it.expr, at)?,
             Expr::Reference(it) => match self.eval_as(&it.expr, at, want)? {
                 // It is not one more that has it.
@@ -157,6 +173,10 @@ impl<'a> Machine<'a> {
             },
             Expr::Lit(it) => literal(&it.lit, want),
             Expr::Path(it) => self.path(it, at, want)?,
+            Expr::Field(it) if is_through(&it.base) => match self.project(expression, at, false)? {
+                Led::Far(at, ty) => self.load(at, &ty).read(),
+                Led::Near(value) => value,
+            },
             Expr::Field(it) => {
                 let value = self.eval(&it.base, at)?;
                 self.field(&value, &member(&it.member))?
@@ -222,6 +242,17 @@ impl<'a> Machine<'a> {
             Expr::Binary(it) => self.binary(it, at, want)?,
             Expr::Cast(it) => {
                 let to = self.ty(&it.ty, at);
+                if to.is(POINTER) {
+                    let value = self.eval_as(&it.expr, at, &to)?;
+                    return Ok(match &value {
+                        // `address as *mut T`, that is not a `&T` whose value is a number.
+                        Value::Integer(number, Whole::Usize) => Value::pointer(*number, to),
+                        Value::Integer(number, _) if matches!(bare(&it.expr), Expr::Lit(_)) => {
+                            Value::pointer(*number, to)
+                        }
+                        _ => self.pointer_to(&value, &to),
+                    });
+                }
                 let value = self.eval(&it.expr, at)?.open();
                 self.cast(value, &to)
             }
@@ -396,6 +427,9 @@ impl<'a> Machine<'a> {
         let value = self.eval_as(&it.expr, at, want)?;
         if let UnOp::Deref(_) = it.op {
             // Only one of what is around it.
+            if let Some(there) = self.pointed(&value) {
+                return Ok(there.read());
+            }
             return Ok(match value.read() {
                 Value::Counted(value) => (*value).clone(),
                 Value::Cell(cell) => self.made(&cell)?,
@@ -423,6 +457,7 @@ impl<'a> Machine<'a> {
         let number = match &value {
             Value::Char(value) => Some(i128::from(u32::from(*value))),
             Value::Bool(value) => Some((*value).into()),
+            Value::Pointer(at, _) => Some(*at),
             Value::Variant(it) => self.number_of(it),
             _ => value.whole(),
         };
@@ -495,6 +530,10 @@ impl<'a> Machine<'a> {
                     _ => value,
                 }
             }
+            Expr::Field(it) if is_through(&it.base) => match self.project(to, at, true)? {
+                Led::Far(at, ty) => self.load(at, &ty),
+                Led::Near(value) => value,
+            },
             Expr::Field(it) => {
                 let base = self.place(&it.base, at)?;
                 self.place_in(&base, &member(&it.member))?
@@ -506,6 +545,9 @@ impl<'a> Machine<'a> {
             }
             Expr::Unary(it) if matches!(it.op, UnOp::Deref(_)) => {
                 let inside = self.place(&it.expr, at)?;
+                if let Some(there) = self.pointed(&inside) {
+                    return Ok(there);
+                }
                 match self.derefs(&inside.read(), "deref_mut")? {
                     Some(inside) => inside,
                     None => inside,
@@ -515,9 +557,88 @@ impl<'a> Machine<'a> {
         })
     }
 
+    /// `&raw mut` something.
+    fn pointer_at(&mut self, to: &'a Expr, at: &At<'a>, want: &Ty) -> Result<'a> {
+        let place = match is_through(to) {
+            true => match self.project(to, at, true)? {
+                Led::Far(at, ty) => Value::pointer(at, Ty::new(POINTER, vec![ty])),
+                Led::Near(place) => place,
+            },
+            false => self.place(to, at)?,
+        };
+        Ok(self.pointer_to(&place, want))
+    }
+
+    /// Where `(*pointer).field.other` leads, without looking at the rest of what is there: it can
+    /// be something else.
+    fn project(&mut self, to: &'a Expr, at: &At<'a>, is_place: bool) -> Result<'a, Led<'a>> {
+        let near = |value| Ok(Led::Near(value));
+        match bare(to) {
+            Expr::Field(it) if is_through(&it.base) => {
+                let name = member(&it.member);
+                let base = match self.project(&it.base, at, is_place)? {
+                    Led::Far(at, ty) => match self.field_from(at, &ty, &name) {
+                        Some((at, ty)) => return Ok(Led::Far(at, ty)),
+                        None => self.load(at, &ty),
+                    },
+                    Led::Near(value) => value,
+                };
+                match is_place {
+                    true => near(self.place_in(&base, &name)?),
+                    false => near(self.field(&base, &name)?),
+                }
+            }
+            Expr::Unary(it) if matches!(it.op, UnOp::Deref(_)) => {
+                let inside = match is_place {
+                    true => self.place(&it.expr, at)?,
+                    false => self.eval(&it.expr, at)?,
+                };
+                if let Value::Pointer(at, ty) = inside.read() {
+                    return match self.is_asked(at) {
+                        true => Ok(Led::Far(at, pointee(&ty).clone())),
+                        false => near(self.load(at, pointee(&ty))),
+                    };
+                }
+                let how = if is_place { "deref_mut" } else { "deref" };
+                near(match self.derefs(&inside.read(), how)? {
+                    Some(inside) => inside,
+                    None => inside,
+                })
+            }
+            _ => near(self.place(to, at)?),
+        }
+    }
+
+    /// Writes through a pointer. What is not behind one gives its place.
+    fn written(
+        &mut self,
+        to: &'a Expr,
+        at: &At<'a>,
+        value: Value<'a>,
+    ) -> Result<'a, Option<Value<'a>>> {
+        let Expr::Unary(it) = to else {
+            return self.place(to, at).map(Some);
+        };
+        if !matches!(it.op, UnOp::Deref(_)) {
+            return self.place(to, at).map(Some);
+        }
+        let inside = self.place(&it.expr, at)?;
+        if let Value::Pointer(at, ty) = inside.read() {
+            drop(self.store(at, pointee(&ty), value));
+            return Ok(None);
+        }
+        Ok(Some(match self.derefs(&inside.read(), "deref_mut")? {
+            Some(inside) => inside,
+            None => inside,
+        }))
+    }
+
     /// The place of a field.
     fn place_in(&mut self, base: &Value<'a>, name: &str) -> Result<'a> {
         let value = base.open();
+        if let Value::Struct(it) = &value {
+            self.see_as(it, name);
+        }
         Ok(match &value {
             Value::Struct(it) => match it.get(name) {
                 Some(value @ Value::Place(_)) => value,
@@ -841,6 +962,9 @@ impl<'a> Machine<'a> {
     pub fn field(&mut self, value: &Value<'a>, name: &str) -> Result<'a> {
         let index = || name.parse::<usize>().ok();
         let value = &value.open();
+        if let Value::Struct(it) = value {
+            self.see_as(it, name);
+        }
         let found = match value {
             Value::Struct(it) => match it.get(name) {
                 Some(value) => Some(value),
@@ -896,8 +1020,20 @@ impl<'a> Machine<'a> {
                 }
             }
             Expr::Field(it) => {
-                let base = self.place(&it.base, at)?;
                 let name = member(&it.member);
+                let base = match is_through(&it.base) {
+                    true => match self.project(&it.base, at, true)? {
+                        Led::Far(at, ty) => match self.field_from(at, &ty, &name) {
+                            Some((at, ty)) => {
+                                drop(self.store(at, &ty, value));
+                                return Ok(());
+                            }
+                            None => self.load(at, &ty),
+                        },
+                        Led::Near(value) => value,
+                    },
+                    false => self.place(&it.base, at)?,
+                };
                 match base.open() {
                     Value::Struct(it) if it.get(&name).is_some() => {
                         let old = it.get(&name).unwrap_or(Value::Unknown);
@@ -929,24 +1065,32 @@ impl<'a> Machine<'a> {
                 }
             }
             Expr::Infer(_) => {}
-            _ => match self.place(to, at)? {
-                Value::Place(place) => place.write(settle(value, &place.read())),
-                // What is behind it is what changes.
-                Value::Struct(old) => {
-                    if let Value::Struct(new) = value.read() {
-                        let fields = new.fields.borrow().clone();
-                        *old.fields.borrow_mut() = fields;
+            _ => match self.written(to, at, value.clone())? {
+                None => {}
+                Some(Value::Place(place)) => place.write(settle(value, &place.read())),
+                Some(there) => match there {
+                    Value::List(old) => {
+                        if let Value::List(new) = value.read() {
+                            old.put_all(new.all());
+                        }
                     }
-                }
-                Value::Style(old) => {
-                    if let Value::Style(new) = value.read()
-                        && !Rc::ptr_eq(&old, &new)
-                    {
-                        let rules = new.borrow().clone();
-                        *old.borrow_mut() = rules;
+                    // What is behind it is what changes.
+                    Value::Struct(old) => {
+                        if let Value::Struct(new) = value.read() {
+                            let fields = new.fields.borrow().clone();
+                            *old.fields.borrow_mut() = fields;
+                        }
                     }
-                }
-                _ => {}
+                    Value::Style(old) => {
+                        if let Value::Style(new) = value.read()
+                            && !Rc::ptr_eq(&old, &new)
+                        {
+                            let rules = new.borrow().clone();
+                            *old.borrow_mut() = rules;
+                        }
+                    }
+                    _ => {}
+                },
             },
         }
         Ok(())
@@ -1141,6 +1285,15 @@ pub fn is_place(expression: &Expr) -> bool {
         Expr::Unary(it) => matches!(it.op, UnOp::Deref(_)),
         Expr::Paren(it) => is_place(&it.expr),
         Expr::Group(it) => is_place(&it.expr),
+        _ => false,
+    }
+}
+
+/// Whether a place is behind a `*`, or in a field of what is.
+fn is_through(expression: &Expr) -> bool {
+    match bare(expression) {
+        Expr::Field(it) => is_through(&it.base),
+        Expr::Unary(it) => matches!(it.op, UnOp::Deref(_)),
         _ => false,
     }
 }

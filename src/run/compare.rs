@@ -26,6 +26,7 @@ impl<'a> Machine<'a> {
         }
         Ok(match (&one, &other) {
             (Value::Integer(a, _), Value::Integer(b, _)) => Some(a.cmp(b)),
+            (Value::Pointer(a, _), Value::Pointer(b, _)) => Some(a.cmp(b)),
             (Value::Unit, Value::Unit) => Some(Ordering::Equal),
             (Value::Text(a), Value::Text(b)) => Some((**a).cmp(&**b)),
             (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
@@ -114,6 +115,7 @@ impl<'a> Machine<'a> {
         }
         Ok(match (&one, &other) {
             (Value::Unknown, _) | (_, Value::Unknown) => None,
+            (Value::Pointer(a, _), Value::Pointer(b, _)) => Some(a == b),
             (Value::Unit, Value::Unit) => Some(true),
             (Value::Integer(a, _), Value::Integer(b, _)) => Some(a == b),
             (Value::Text(a), Value::Text(b)) => Some(**a == **b),

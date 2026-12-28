@@ -30,6 +30,15 @@ pub fn open_names(function: &Function) -> Vec<String> {
     all.flat_map(names).collect()
 }
 
+/// The ones that nobody said are not known, instead of a type with that name.
+pub fn leave_open(open: Vec<String>, all: &mut Vec<(String, Ty)>) {
+    for name in open {
+        if !all.iter().any(|it| it.0 == name) {
+            all.push((name, Ty::default()));
+        }
+    }
+}
+
 /// Says in `all` what the `open` names of a written type are, when it is `ty`.
 pub fn tell(written: &Type, ty: &Ty, open: &[String], all: &mut Vec<(String, Ty)>) {
     if ty.is_any() {

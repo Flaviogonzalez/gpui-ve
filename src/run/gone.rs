@@ -189,7 +189,7 @@ impl<'a> Machine<'a> {
 }
 
 /// Whether something in it has to be let go, and nobody else has it.
-fn is_only(value: &Value, count: usize) -> bool {
+pub fn is_only(value: &Value, count: usize) -> bool {
     match value {
         Value::Struct(it) => {
             Rc::strong_count(it) <= count

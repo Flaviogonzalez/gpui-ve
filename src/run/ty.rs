@@ -15,6 +15,10 @@ pub const TUPLE: &str = "()";
 pub const ARRAY: &str = "[]";
 /// `[T]`, that is a part of a list.
 pub const SLICE: &str = "[..]";
+/// `*const T` and `*mut T`.
+pub const POINTER: &str = "*";
+/// `&T`, only where it matters how much something takes.
+pub const REFERENCE: &str = "&";
 /// `impl Fn() -> T`, with what it returns.
 pub const CALL: &str = "fn";
 /// `impl Iterator<Item = T>`.
@@ -74,6 +78,15 @@ impl Ty {
     pub fn held(&self) -> &Ty {
         match self.foreign() {
             Some("Box" | "Pin" | "Into" | "AsRef" | "Borrow" | "Cow") => self.arg(0).held(),
+            _ => self,
+        }
+    }
+
+    /// The same, also out of what is here as if it was not there.
+    pub fn held_all(&self) -> &Ty {
+        match self.foreign() {
+            Some("ManuallyDrop") => self.arg(0).held_all(),
+            _ if !std::ptr::eq(self.held(), self) => self.held().held_all(),
             _ => self,
         }
     }

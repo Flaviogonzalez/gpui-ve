@@ -98,7 +98,14 @@ impl<'a> Machine<'a> {
             true => want.held().clone(),
             false => of.clone(),
         };
-        if let Some(value) = self.memory(before, last, &given, generic, want)? {
+        let pointed = match last {
+            "dangling" | "uninit" | "zeroed" => &made_of,
+            _ => of,
+        };
+        if let Some(value) = self.pointer_function(pointed, before, last, &given, generic, want)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.memory(before, last, &given, want)? {
             return Ok(value);
         }
         let places = given.clone();
@@ -284,9 +291,7 @@ impl<'a> Machine<'a> {
                     }
                 }))
             }
-            (Some("Box" | "Pin" | "NonNull"), "new" | "pin" | "from" | "leak", [value]) => {
-                value.clone()
-            }
+            (Some("Box" | "Pin"), "new" | "pin" | "from" | "leak", [value]) => value.clone(),
             (Some(ty), "new", [value]) if ty.starts_with("NonZero") => {
                 let whole = number::not_zero(ty).or(Whole::of(of.arg(0).foreign().unwrap_or("")));
                 let value = match (value, whole) {
@@ -357,7 +362,6 @@ impl<'a> Machine<'a> {
         before: Option<&str>,
         name: &str,
         given: &[Value<'a>],
-        generic: &Ty,
         want: &Ty,
     ) -> Result<'a, Option<Value<'a>>> {
         if !matches!(before, None | Some("mem" | "ptr")) {
@@ -408,16 +412,6 @@ impl<'a> Machine<'a> {
                 Value::Option(it) => Value::Bool(it.is_some()),
                 _ => Value::Unknown,
             },
-            ("size_of", []) => {
-                let name = generic.foreign().unwrap_or_default();
-                match (Whole::of(name), name) {
-                    (Some(whole), _) => Value::size(whole.bits() as usize / 8),
-                    (_, "f32" | "char") => Value::size(4),
-                    (_, "f64") => Value::size(8),
-                    (_, "bool") => Value::size(1),
-                    _ => Value::Unknown,
-                }
-            }
             _ => return Ok(None),
         }))
     }

@@ -25,6 +25,7 @@ pub struct Index<'a> {
     /// The traits that are for everything that has some others.
     blanket: BTreeMap<String, Vec<BTreeSet<String>>>,
     /// What those say of each method, with what they ask for.
+    wide_constants: Vec<(String, Constant<'a>)>,
     widely: BTreeMap<String, Vec<(BTreeSet<String>, Function<'a>)>>,
     /// Whether something of the code depends on who has each thing and until when.
     pub counts: bool,
@@ -65,6 +66,7 @@ impl<'a> Index<'a> {
             values: BTreeMap::new(),
             blanket: BTreeMap::new(),
             widely: BTreeMap::new(),
+            wide_constants: Vec::new(),
             counts: false,
         };
         let mut counts = Counts(false);
@@ -138,6 +140,17 @@ impl<'a> Index<'a> {
             if let Some(generic) = block.generics.type_params().find(is_it) {
                 let bounds = bounds(generic, &block.generics);
                 for item in &block.items {
+                    if let ImplItem::Const(it) = item {
+                        let constant = Constant {
+                            module,
+                            of: Some(&*block.self_ty),
+                            this: None,
+                            block: Some(block),
+                            ty: &it.ty,
+                            value: &it.expr,
+                        };
+                        self.wide_constants.push((it.ident.to_string(), constant));
+                    }
                     if let ImplItem::Fn(function) = item
                         && is_here(&function.attrs)
                     {
@@ -242,10 +255,16 @@ impl<'a> Index<'a> {
     }
 
     pub fn constant(&self, ty: &Name, name: &str) -> Option<Constant<'a>> {
-        let methods = self.types.get(ty)?;
-        methods.constants.get(name).cloned().or_else(|| {
-            let mut has = methods.has.iter();
-            has.find_map(|of| self.values.get(&(of.clone(), name.to_owned())).cloned())
+        let own = self.types.get(ty).and_then(|methods| {
+            methods.constants.get(name).cloned().or_else(|| {
+                let mut has = methods.has.iter();
+                has.find_map(|of| self.values.get(&(of.clone(), name.to_owned())).cloned())
+            })
+        });
+        // The one of an `impl` that is for everything.
+        own.or_else(|| {
+            let mut all = self.wide_constants.iter();
+            all.find(|it| it.0 == name).map(|it| it.1.clone())
         })
     }
 

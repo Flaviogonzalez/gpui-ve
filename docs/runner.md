@@ -28,6 +28,8 @@ These decisions are under everything else.
 - **Reading and writing is only done in memory.** All of `std::io` goes through one read or one write, and the readers and writers of the code are asked by theirs (`src/run/native/io.rs`). What the program would print goes nowhere, and the standard input is empty.
 - **An `async` stops where it waits and goes on from there.** It can only wait in its own body, so only what is around the `.await` keeps where it was: the statement of a block, the turn of a loop, the arm of a `match`, and what the same expression had already (`src/run/wait.rs`). Nothing runs an `async` by itself: the code that is followed has to ask for it, and what `cx.spawn` is given is not followed.
 
+- **A pointer is a number.** Each thing that has a pointer to it gets a room, very far from the others, and the number says which room it is and how many bytes into it (`src/run/memory.rs`). So it can be added to, compared, marked in its lowest bits or mixed with another one, as in Rust. It doesn't keep what it leads to: only `Box::into_raw`, `Rc::into_raw` and the like do. What `alloc` gives has nothing until it is written, and what is there can be asked as another type: it goes to bytes and back, with the sizes and the places of the fields that the compiler gives today on 64 bits (`src/run/layout.rs`). What can't be bytes, as a `String`, can only be asked as what it is.
+
 The compiler is the judge of all this. The files of `src/run/cases/` are Rust that has nothing to do with an interface, and each one gives some lines. `cargo test` compiles them and also follows them, and the lines have to be the same.
 
 The threads are followed one after the other, and what the machine has (files, network, clock) is not looked at.
@@ -48,8 +50,9 @@ It gives a body for the 53 components of gpui-catalog that are read, tried on 20
 - **Shadows** that are a list of `BoxShadow`, as the ones of a theme. The schema can't write them.
 - What depends on the clock or on what a crate that is not read does, such as the days of a `Calendar`.
 - What a `Drop` does in the middle of a statement, which is followed when the statement ends.
+- **The pointer to the letters of a text**, as `text.as_ptr()`. The one of `text.as_bytes()` is followed.
 - **What `parse()` gives when its type is not written there** and the text is not a number. `text.parse::<Tree>()` is followed.
 
-The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same. So does a cloth that is woven by multiplying matrices whose sizes are `const` generics, and a flame graph whose bars are written by the `Drop` of its guards, a ring that shares keys by their hash, a file of bytes with a picture inside, tasks that share a door while a clock goes on, and a world whose things have parts of any type.
+The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same. So does a cloth that is woven by multiplying matrices whose sizes are `const` generics, and a flame graph whose bars are written by the `Drop` of its guards, a ring that shares keys by their hash, a file of bytes with a picture inside, tasks that share a door while a clock goes on, a world whose things have parts of any type, and an allocator that keeps texts and points in one piece of memory.
 
 The example says for each component what was left out. With a name, it writes its body: `cargo run --example draw -- ../gpui-catalog Button variant=outline`.

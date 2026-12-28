@@ -197,6 +197,7 @@ impl<'a> Machine<'a> {
             Value::Unit => return Ok(()),
             Value::Bool(it) => told(it),
             Value::Char(it) => told(it),
+            Value::Pointer(it, _) => told(it as usize),
             Value::Text(it) => told(&it.text),
             Value::Duration(it) => told(it),
             Value::Integer(it, Whole::Any) => vec![Told::Whole(it, Whole::I32)],

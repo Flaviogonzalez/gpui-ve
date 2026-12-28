@@ -13,6 +13,7 @@ pub mod io;
 mod iter;
 mod list;
 mod number;
+pub mod pointer;
 mod task;
 mod text;
 mod written;
@@ -496,6 +497,21 @@ impl<'a> Machine<'a> {
         let read = receiver.read();
         if let Some(value) = self.own_method(&read, name, &given)? {
             return Ok(value);
+        }
+        if let Value::Pointer(..) = &read
+            && let Some(value) = self.pointer_method(&read, name, &given, turbofish, want)?
+        {
+            return Ok(value);
+        }
+        if let Some(value) = self.gives_pointer(&read, name, &given) {
+            return Ok(value);
+        }
+        if let Some(value) = Self::layout_method(&read, name, &given) {
+            return Ok(value);
+        }
+        if let (Value::List(list), "align_to" | "align_to_mut") = (&read, name) {
+            let all = self.seen_as(&read, list.len(), turbofish);
+            return Ok(all.unwrap_or(Value::Unknown));
         }
         if let Some(value) = self.dyn_method(&receiver, &read, name, &given, turbofish, want) {
             return Ok(value);

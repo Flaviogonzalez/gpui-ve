@@ -3,6 +3,7 @@
 use syn::Expr;
 
 use crate::run::{
+    call::Target,
     eval::{Machine, Result},
     ty::{ANY, Float, Whole},
     value::{At, Formatter, Iter, Kind, Spec, Value, shared},
@@ -36,6 +37,17 @@ impl<'a> Machine<'a> {
         let Value::Text(template) = given.remove(0).read() else {
             return Ok(Value::Unknown);
         };
+        // `{START}` can be a constant.
+        for name in template.split(['{', '}', ':', '.', '$']) {
+            let is_known = named.iter().any(|it| it.0 == name) || at.get(name).is_some();
+            if !is_known
+                && syn::parse_str::<syn::Ident>(name).is_ok()
+                && let Target::Constant(constant) = self.target(&[name.to_owned()], at)
+            {
+                let value = self.constant(constant)?;
+                named.push((name.to_owned(), value));
+            }
+        }
         let find = |name: &str| match name.parse::<usize>() {
             Ok(index) => given.get(index).cloned(),
             Err(_) => {
@@ -107,6 +119,7 @@ impl<'a> Machine<'a> {
         Ok(match &value {
             Value::Text(text) => Some(pad(cut(text, spec), spec, false)),
             Value::Char(char) => Some(pad(char.to_string(), spec, false)),
+            Value::Pointer(at, _) => Some(pad(format!("{at:#x}"), spec, false)),
             Value::Bool(value) => Some(pad(value.to_string(), spec, false)),
             Value::Integer(value, whole) => Some(integer(*value, *whole, spec)),
             Value::Number(value, float) => Some(number(*value, *float, spec)),

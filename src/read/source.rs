@@ -168,6 +168,7 @@ impl Source {
                         self.add([name.clone(), vec![item.ident.to_string()]].concat(), items);
                     }
                 }
+                Item::Union(item) => module.items.push(as_structure(item)),
                 item => module.items.push(item),
             }
         }
@@ -496,6 +497,21 @@ impl Module {
             _ => false,
         })
     }
+}
+
+/// A `union` has the fields of a `struct`, and a mark for the ones that care.
+fn as_structure(item: syn::ItemUnion) -> Item {
+    let mut attributes = item.attrs;
+    attributes.push(syn::parse_quote! { #[it_is_a_union] });
+    Item::Struct(syn::ItemStruct {
+        attrs: attributes,
+        vis: item.vis,
+        struct_token: Default::default(),
+        ident: item.ident,
+        generics: item.generics,
+        fields: syn::Fields::Named(item.fields),
+        semi_token: None,
+    })
 }
 
 pub fn segments(path: &syn::Path) -> Vec<String> {

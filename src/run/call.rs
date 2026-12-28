@@ -10,7 +10,7 @@ use super::{
     gone::takes_it,
     index::{Constant, bare as bare_type, path_of},
     native,
-    ty::{ANY, ARRAY, CALL, EACH, Float, SLICE, TUPLE, Ty, Whole},
+    ty::{ANY, ARRAY, CALL, EACH, Float, POINTER, REFERENCE, SLICE, TUPLE, Ty, Whole},
     value::{At, Fields, Function, Generics, Gone, Kind, Shared, Value, Values, Variant, shared},
     wait::{Body, Code, Task},
 };
@@ -49,7 +49,8 @@ impl<'a> Machine<'a> {
                 return Target::Maker(Ty { name, args }, variant);
             }
         } else if let [name] = before
-            && let Some(ty) = at.generic(name).or(this.filter(|_| name == "Self"))
+            && let said = at.generic(name).filter(|it| !it.is_any())
+            && let Some(ty) = said.or(this.filter(|_| name == "Self"))
         {
             let native = || Target::Native([ty.name.clone(), vec![last.clone()]].concat());
             return self.associated(ty, last).unwrap_or_else(native);
@@ -110,6 +111,13 @@ impl<'a> Machine<'a> {
                 return found;
             }
         }
+        // What an `impl<T> Trait for T` says of a type that is not of the code.
+        if let [name] = before
+            && let Some(mut constant) = self.index.constant(&vec![name.clone()], last)
+        {
+            constant.this = Some(Rc::new(Ty::new(name, Vec::new())));
+            return Target::Constant(constant);
+        }
         native()
     }
 
@@ -148,7 +156,15 @@ impl<'a> Machine<'a> {
 
     /// The type that is written there.
     pub fn ty(&mut self, ty: &'a Type, at: &At<'a>) -> Ty {
+        if self.keeps_references {
+            match ty {
+                Type::Reference(it) => return Ty::new(REFERENCE, vec![self.ty(&it.elem, at)]),
+                Type::TraitObject(_) => return Ty::new("dyn", Vec::new()),
+                _ => {}
+            }
+        }
         match bare_type(ty) {
+            Type::Ptr(it) => Ty::new(POINTER, vec![self.ty(&it.elem, at)]),
             Type::Tuple(it) => Ty::new(TUPLE, self.types(&it.elems, at)),
             Type::Slice(it) => Ty::new(SLICE, vec![self.ty(&it.elem, at)]),
             Type::Array(it) => {
@@ -468,7 +484,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn variant(&self, ty: Ty, name: String, fields: Fields<'a>) -> Value<'a> {
+    pub fn variant(&self, ty: Ty, name: String, fields: Fields<'a>) -> Value<'a> {
         let item = self.index.source.enumeration(&ty.name);
         let mut variants = item.iter().flat_map(|item| &item.variants);
         self.watched(Value::Variant(Rc::new(Variant {
@@ -514,7 +530,9 @@ impl<'a> Machine<'a> {
 
     fn inside_function(&self, it: &Function<'a>) -> At<'a> {
         let mut at = self.inside_of(it.module, it.this.clone(), it.block);
-        at.generics = Rc::new([&it.generics[..], &at.generics[..]].concat());
+        let mut generics = [&it.generics[..], &at.generics[..]].concat();
+        generic::leave_open(open_names(it), &mut generics);
+        at.generics = Rc::new(generics);
         at
     }
 
@@ -725,23 +743,42 @@ impl<'a> Machine<'a> {
                         let ty = called.qself.as_ref().map(|it| self.ty(&it.ty, at));
                         let ty = ty.or_else(|| {
                             let name = called.path.segments.first()?.ident.to_string();
-                            at.generic(&name).cloned()
+                            at.generic(&name).filter(|it| !it.is_any()).cloned()
                         });
                         ty.unwrap_or(Ty::new(&path[count - 2], args.unwrap_or_default()))
                     }
                 };
                 let last = called.path.segments.last();
-                let given = last.map(|it| self.given_types(&it.arguments, at));
+                let is_size = path.iter().any(|it| it == "Layout")
+                    || path.last().is_some_and(|it| {
+                        matches!(
+                            it.as_str(),
+                            "size_of" | "align_of" | "needs_drop" | "__offset_of"
+                        )
+                    });
+                let given = last.map(|it| match is_size {
+                    true => self.with_references(|this| this.given_types(&it.arguments, at)),
+                    false => self.given_types(&it.arguments, at),
+                });
                 let given = given.unwrap_or_default();
                 let sized = Ty::new(ARRAY, given.clone());
                 let is_array = path.ends_with(&["array".into(), "from_fn".into()]);
                 let want = if is_array && given.len() > 1 {
                     &sized
+                } else if path.ends_with(&["transmute".into()]) && given.len() > 1 {
+                    &given[1]
                 } else {
                     want
                 };
+                let want = &want.clone();
                 let given = given.first().cloned().unwrap_or_default();
-                let arguments = self.arguments(&it.args, at, &[inside])?;
+                let arguments = match native::pointer::asks_pointer(&path) {
+                    true => {
+                        let to = Ty::new(POINTER, Vec::new());
+                        self.arguments(&it.args, at, &[to.clone(), to])?
+                    }
+                    false => self.arguments(&it.args, at, &[inside])?,
+                };
                 self.native_function(&path, arguments, &of, &given, want)
             }
         }
@@ -988,7 +1025,8 @@ impl<'a> Machine<'a> {
             there @ Value::Place(_) => there,
             // What is not shared can only change where it is.
             there
-                if native::changes(&there, &name)
+                if !is_behind
+                    && native::changes(&there, &name)
                     && is_place(&it.receiver)
                     && !does_more(&it.receiver) =>
             {
@@ -1418,6 +1456,7 @@ impl<'a> Machine<'a> {
         if let ReturnType::Type(_, ty) = &it.sig.output {
             tell(ty, want, &open, &mut generics);
         }
+        generic::leave_open(open, &mut generics);
         let mut at = At::new(it.module, this);
         at.generics = Rc::new(generics);
         at.block = it.block;
@@ -1495,7 +1534,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn is_copied(&self, value: &Value<'a>) -> bool {
+    pub fn is_copied(&self, value: &Value<'a>) -> bool {
         match value {
             Value::List(list) => list.kind == Kind::Array,
             Value::Struct(it) => self.index.has(&it.ty.name, "Copy"),
@@ -1550,6 +1589,17 @@ impl<'a> Machine<'a> {
             return Ok(value);
         }
         let ty = ty.held();
+        if matches!(ty.foreign(), Some(POINTER | "NonNull")) {
+            return Ok(match &value {
+                Value::Unknown => value,
+                Value::Pointer(..) if ty.arg(0).is_any() => value,
+                Value::Pointer(_, own) if !own.arg(0).is_any() => value,
+                Value::Pointer(..) | Value::Place(_) | Value::Struct(_) | Value::List(_) => {
+                    self.pointer_to(&value, ty)
+                }
+                _ => value,
+            });
+        }
         Ok(match &value {
             // A `&String` is given where a `&str` is asked.
             Value::Text(it) => match TEXTS.iter().find(|name| ty.is(name)) {
@@ -1645,6 +1695,7 @@ impl<'a> Machine<'a> {
             Value::Counted(it) => self.is_typed(it, ty.arg(0)),
             Value::Cell(it) => self.is_typed(&it.value.borrow(), ty.arg(0)),
             Value::Task(it) => it.returns.borrow().is_any(),
+            Value::Pointer(_, own) => own.arg(0).is_any(),
             _ => false,
         }
     }
@@ -1804,6 +1855,7 @@ pub fn type_of(value: &Value) -> Ty {
         }
         Value::Tuple(values) => Ty::new(TUPLE, values.iter().map(type_of).collect()),
         Value::Unit => one(TUPLE),
+        Value::Pointer(_, ty) => (**ty).clone(),
         Value::Task(it) => Ty::new("Future", vec![it.returns.borrow().clone()]),
         _ => value.ty().cloned().unwrap_or_default(),
     }
