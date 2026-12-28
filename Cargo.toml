@@ -1,0 +1,13 @@
+[package]
+name = "gpui-ve"
+version = "0.0.0"
+edition = "2024"
+description = "Visual editor for GPUI"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }

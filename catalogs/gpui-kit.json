@@ -1,0 +1,225 @@
+{
+  "name": "gpui-kit",
+  "version": "1.1.0",
+  "imports": ["gpui_kit::{prelude::*, *}"],
+  "components": [
+    {
+      "name": "Button",
+      "properties": [
+        { "name": "id", "kind": "value", "type": "id", "required": true },
+        { "name": "label", "kind": "value", "type": "text" },
+        {
+          "name": "variant",
+          "kind": "value",
+          "type": {
+            "choice": ["default", "primary", "secondary", "danger", "warning", "success", "info", "ghost", "link", "text"]
+          },
+          "default": "default"
+        },
+        { "name": "outline", "kind": "value", "type": "bool", "default": false },
+        { "name": "size", "kind": "value", "type": { "choice": ["xsmall", "small", "medium", "large"] }, "default": "medium" },
+        { "name": "compact", "kind": "value", "type": "bool", "default": false },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "selected", "kind": "value", "type": "bool", "default": false },
+        { "name": "loading", "kind": "value", "type": "bool", "default": false },
+        { "name": "tooltip", "kind": "value", "type": "text" },
+        { "name": "accessibility_label", "kind": "value", "type": "text" },
+        { "name": "on_click", "kind": "event", "arguments": [{ "name": "event", "type": "&ClickEvent" }] },
+        { "name": "children", "kind": "slot", "many": true },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, Size, button::{Button, ButtonVariants as _}}"],
+        "create": "Button::new({id})",
+        "write": {
+          "id": { "as": "argument", "code": "{value}" },
+          "label": { "as": "method", "code": ".label({value})" },
+          "variant": {
+            "as": "options",
+            "code": {
+              "default": "",
+              "primary": ".primary()",
+              "secondary": ".secondary()",
+              "danger": ".danger()",
+              "warning": ".warning()",
+              "success": ".success()",
+              "info": ".info()",
+              "ghost": ".ghost()",
+              "link": ".link()",
+              "text": ".text()"
+            }
+          },
+          "outline": { "as": "flag", "code": ".outline()" },
+          "size": {
+            "as": "options",
+            "code": {
+              "xsmall": ".xsmall()",
+              "small": ".small()",
+              "medium": ".with_size(Size::Medium)",
+              "large": ".large()"
+            }
+          },
+          "compact": { "as": "flag", "code": ".compact()" },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "selected": { "as": "method", "code": ".selected({value})" },
+          "loading": { "as": "method", "code": ".loading({value})" },
+          "tooltip": { "as": "method", "code": ".tooltip({value})" },
+          "accessibility_label": { "as": "method", "code": ".accessibility_label({value})" },
+          "on_click": { "as": "method", "code": ".on_click({handler})" },
+          "children": { "as": "child", "code": ".child({element})" }
+        }
+      }
+    },
+    {
+      "name": "Input",
+      "properties": [
+        { "name": "state", "kind": "state" },
+        { "name": "placeholder", "kind": "value", "type": "text" },
+        { "name": "default_value", "kind": "value", "type": "text" },
+        { "name": "accessibility_label", "kind": "value", "type": "text" },
+        { "name": "size", "kind": "value", "type": { "choice": ["xsmall", "small", "medium", "large"] }, "default": "medium" },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "readonly", "kind": "value", "type": "bool", "default": false },
+        { "name": "cleanable", "kind": "value", "type": "bool", "default": false },
+        { "name": "mask_toggle", "kind": "value", "type": "bool", "default": false },
+        { "name": "prefix", "kind": "slot" },
+        { "name": "suffix", "kind": "slot" },
+        { "name": "on_change", "kind": "event" },
+        {
+          "name": "on_enter",
+          "kind": "event",
+          "arguments": [{ "name": "secondary", "type": "&bool" }, { "name": "shift", "type": "&bool" }]
+        },
+        { "name": "on_focus", "kind": "event" },
+        { "name": "on_blur", "kind": "event" },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["gpui_kit::component::{Sizable as _, Size, input::{Input, InputEvent, InputState}}"],
+        "create": "Input::new(&{state})",
+        "write": {
+          "state": {
+            "as": "keep",
+            "type": "Entity<InputState>",
+            "create": "cx.new(|cx| InputState::new(window, cx){chain})"
+          },
+          "placeholder": { "as": "method", "on": "state", "code": ".placeholder({value})" },
+          "default_value": { "as": "method", "on": "state", "code": ".default_value({value})" },
+          "accessibility_label": { "as": "method", "code": ".aria_label({value})" },
+          "size": {
+            "as": "options",
+            "code": {
+              "xsmall": ".xsmall()",
+              "small": ".small()",
+              "medium": ".with_size(Size::Medium)",
+              "large": ".large()"
+            }
+          },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "readonly": { "as": "method", "code": ".readonly({value})" },
+          "cleanable": { "as": "method", "code": ".cleanable({value})" },
+          "mask_toggle": { "as": "flag", "code": ".mask_toggle()" },
+          "prefix": { "as": "child", "code": ".prefix({element})" },
+          "suffix": { "as": "child", "code": ".suffix({element})" },
+          "on_change": { "as": "subscribe", "on": "state", "event": "InputEvent", "pattern": "InputEvent::Change" },
+          "on_enter": {
+            "as": "subscribe",
+            "on": "state",
+            "event": "InputEvent",
+            "pattern": "InputEvent::PressEnter { secondary, shift }"
+          },
+          "on_focus": { "as": "subscribe", "on": "state", "event": "InputEvent", "pattern": "InputEvent::Focus" },
+          "on_blur": { "as": "subscribe", "on": "state", "event": "InputEvent", "pattern": "InputEvent::Blur" }
+        }
+      }
+    },
+    {
+      "name": "Select",
+      "properties": [
+        { "name": "state", "kind": "state" },
+        { "name": "options", "kind": "value", "type": { "list": [{ "name": "label", "kind": "value", "type": "text", "required": true }] } },
+        { "name": "default_index", "kind": "value", "type": "integer" },
+        { "name": "searchable", "kind": "value", "type": "bool", "default": false },
+        { "name": "placeholder", "kind": "value", "type": "text" },
+        { "name": "accessibility_label", "kind": "value", "type": "text" },
+        { "name": "size", "kind": "value", "type": { "choice": ["xsmall", "small", "medium", "large"] }, "default": "medium" },
+        { "name": "cleanable", "kind": "value", "type": "bool", "default": false },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "on_change", "kind": "event", "arguments": [{ "name": "value", "type": "&Option<SharedString>" }] },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["gpui_kit::component::{IndexPath, Sizable as _, Size, select::{Select, SelectEvent, SelectState}}"],
+        "create": "Select::new(&{state})",
+        "write": {
+          "state": {
+            "as": "keep",
+            "type": "Entity<SelectState<Vec<SharedString>>>",
+            "create": "cx.new(|cx| SelectState::new(vec![{options}], {default_index}, window, cx){chain})"
+          },
+          "options": {
+            "as": "items",
+            "on": "state",
+            "code": "{items}",
+            "item": {
+              "create": "SharedString::from({label})",
+              "write": { "label": { "as": "argument", "code": "{value}" } }
+            }
+          },
+          "default_index": { "as": "argument", "on": "state", "code": "Some(IndexPath::new({value}))", "absent": "None" },
+          "searchable": { "as": "method", "on": "state", "code": ".searchable({value})" },
+          "placeholder": { "as": "method", "code": ".placeholder({value})" },
+          "accessibility_label": { "as": "method", "code": ".accessibility_label({value})" },
+          "size": {
+            "as": "options",
+            "code": {
+              "xsmall": ".xsmall()",
+              "small": ".small()",
+              "medium": ".with_size(Size::Medium)",
+              "large": ".large()"
+            }
+          },
+          "cleanable": { "as": "method", "code": ".cleanable({value})" },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "on_change": {
+            "as": "subscribe",
+            "on": "state",
+            "event": "SelectEvent<Vec<SharedString>>",
+            "pattern": "SelectEvent::Confirm(value)"
+          }
+        }
+      }
+    },
+    {
+      "name": "Dialog",
+      "description": "It renders as its trigger, which opens it.",
+      "properties": [
+        { "name": "trigger", "kind": "slot" },
+        { "name": "children", "kind": "slot", "many": true },
+        { "name": "close_button", "kind": "value", "type": "bool", "default": true },
+        { "name": "overlay_closable", "kind": "value", "type": "bool", "default": true },
+        { "name": "keyboard", "kind": "value", "type": "bool", "default": true },
+        { "name": "on_close", "kind": "event", "arguments": [{ "name": "event", "type": "&ClickEvent" }] },
+        { "name": "style", "kind": "style" }
+      ],
+      "commands": ["close"],
+      "code": {
+        "imports": ["gpui_kit::component::{WindowExt as _, dialog::Dialog}"],
+        "create": "Dialog::new(cx)",
+        "write": {
+          "trigger": { "as": "child", "code": ".trigger({element})" },
+          "children": {
+            "as": "builder",
+            "code": ".content(move |content, _window, _cx| content{children})",
+            "child": ".child({element})"
+          },
+          "close_button": { "as": "method", "code": ".close_button({value})" },
+          "overlay_closable": { "as": "method", "code": ".overlay_closable({value})" },
+          "keyboard": { "as": "method", "code": ".keyboard({value})" },
+          "on_close": { "as": "method", "code": ".on_close({handler})" }
+        },
+        "commands": { "close": "window.close_dialog(cx);" }
+      }
+    }
+  ]
+}

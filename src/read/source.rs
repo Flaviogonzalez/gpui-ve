@@ -1,0 +1,438 @@
+//! The Rust files of a catalog and of the crates it uses, and where each name in them leads.
+//!
+//! It follows modules, `use`, re-exports and type aliases. It doesn't expand macros.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use syn::{
+    Expr, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemImpl, Lit, Meta,
+    PathArguments, Type, TypeParamBound, UseTree,
+};
+
+/// The path of a name, with its module: `components::button::Button`.
+pub type Name = Vec<String>;
+
+#[derive(Default)]
+pub struct Module {
+    pub items: Vec<Item>,
+    /// By the name they have in this module. The path is as it was written.
+    uses: BTreeMap<String, Vec<String>>,
+    /// The names of `uses` that other modules can see through this one.
+    exported: Vec<String>,
+    globs: Vec<Vec<String>>,
+}
+
+#[derive(Default)]
+pub struct Source {
+    /// The modules of the catalog, by their path. Those of another crate start with its name.
+    pub modules: BTreeMap<Name, Module>,
+    pub crates: BTreeSet<String>,
+}
+
+impl Source {
+    /// Reads the folders of `root` that have a `mod.rs`. Each one is a module of the crate.
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let mut source = Self::default();
+        for entry in fs::read_dir(root)? {
+            let folder = entry?.path();
+            let file = folder.join("mod.rs");
+            if file.is_file() {
+                let name = folder.file_name().unwrap_or_default().to_string_lossy();
+                source.add_file(vec![name.into_owned()], &file)?;
+            }
+        }
+        Ok(source)
+    }
+
+    /// Reads another crate, from the file that is its root.
+    pub fn add_crate(&mut self, name: &str, root: &Path) -> io::Result<()> {
+        self.crates.insert(name.to_owned());
+        self.add_file(vec![name.to_owned()], root)
+    }
+
+    /// The crate a module is in, as the start of its path. The catalog has none.
+    fn crate_of<'a>(&self, module: &'a [String]) -> &'a [String] {
+        match module.first() {
+            Some(first) if self.crates.contains(first) => &module[..1],
+            _ => &[],
+        }
+    }
+
+    /// Whether a name is of the catalog, and not of another crate.
+    pub fn is_own(&self, name: &[String]) -> bool {
+        self.crate_of(name).is_empty()
+    }
+
+    fn add_file(&mut self, name: Name, file: &Path) -> io::Result<()> {
+        let text = fs::read_to_string(file)?;
+        let parsed = syn::parse_file(&text)
+            .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))?;
+        let folder = file.parent().unwrap_or(Path::new(""));
+        // The submodules of `a/mod.rs` are in `a`, and those of `a.rs` too. Those of the root of a
+        // crate are next to it.
+        let is_root = name.len() == 1 && !self.is_own(&name);
+        let children = if is_root || file.file_name().is_some_and(|name| name == "mod.rs") {
+            folder.to_owned()
+        } else {
+            file.with_extension("")
+        };
+        for (child, path) in self.add(name.clone(), parsed.items) {
+            let file = match path {
+                Some(path) => folder.join(path),
+                None => [format!("{child}.rs"), format!("{child}/mod.rs")]
+                    .iter()
+                    .map(|path| children.join(path))
+                    .find(|path| path.is_file())
+                    .unwrap_or_default(),
+            };
+            // A module of tests or of another platform may be missing.
+            if file.is_file() {
+                self.add_file([name.clone(), vec![child]].concat(), &file)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a module, and returns those it declares in other files, with their `#[path]`.
+    pub fn add(&mut self, name: Name, items: Vec<Item>) -> Vec<(String, Option<PathBuf>)> {
+        let mut module = Module::default();
+        let mut files = Vec::new();
+        for item in items {
+            match item {
+                Item::Use(item) => {
+                    let public = !matches!(item.vis, syn::Visibility::Inherited);
+                    module.add_use(&item.tree, Vec::new(), public);
+                }
+                Item::Mod(item) => match item.content {
+                    Some((_, items)) => {
+                        self.add([name.clone(), vec![item.ident.to_string()]].concat(), items);
+                    }
+                    None => {
+                        let path = item
+                            .attrs
+                            .iter()
+                            .find_map(|attribute| match &attribute.meta {
+                                Meta::NameValue(meta) if meta.path.is_ident("path") => {
+                                    text_of(&meta.value).map(PathBuf::from)
+                                }
+                                _ => None,
+                            });
+                        files.push((item.ident.to_string(), path));
+                    }
+                },
+                item => module.items.push(item),
+            }
+        }
+        // The root, where the paths that start with `crate` begin.
+        self.modules.entry(Vec::new()).or_default();
+        self.modules.insert(name, module);
+        files
+    }
+
+    /// Where a path written in `module` leads, following what is re-exported. `None` when it is
+    /// in none of the files that were read.
+    pub fn resolve(&self, module: &[String], path: &[String]) -> Option<Name> {
+        self.follow(module, path, &mut BTreeMap::new())
+    }
+
+    /// `found` is what was already looked for. Modules import each other with globs, so what is
+    /// still being looked for is there too, as not found.
+    fn follow(
+        &self,
+        module: &[String],
+        path: &[String],
+        found: &mut BTreeMap<(Name, Name), Option<Name>>,
+    ) -> Option<Name> {
+        let key = (module.to_vec(), path.to_vec());
+        if let Some(known) = found.get(&key) {
+            return known.clone();
+        }
+        found.insert(key.clone(), None);
+        let name = self.search(module, path, found);
+        found.insert(key, name.clone());
+        name
+    }
+
+    fn search(
+        &self,
+        module: &[String],
+        path: &[String],
+        found: &mut BTreeMap<(Name, Name), Option<Name>>,
+    ) -> Option<Name> {
+        let (first, rest) = path.split_first()?;
+        let base = match first.as_str() {
+            "crate" => self.crate_of(module).to_vec(),
+            "self" => module.to_vec(),
+            "super" => module.split_last()?.1.to_vec(),
+            _ => {
+                let here = self.modules.get(module)?;
+                let own = [module, std::slice::from_ref(first)].concat();
+                if here.defines(first) || self.modules.contains_key(&own) {
+                    own
+                } else if self.crates.contains(first) {
+                    vec![first.clone()]
+                } else if let Some(used) = here.uses.get(first) {
+                    // `use gpui::gpui` would come back here.
+                    if used.first() == Some(first) {
+                        return None;
+                    }
+                    self.follow(module, used, found)?
+                } else {
+                    let mut globs = here.globs.iter();
+                    globs.find_map(|glob| {
+                        let from = self.follow(module, glob, found)?;
+                        (from != module)
+                            .then(|| self.follow(&from, std::slice::from_ref(first), found))?
+                    })?
+                }
+            }
+        };
+        match rest {
+            [] => Some(base),
+            _ if self.modules.contains_key(&base) => {
+                if rest[0] == "super" || rest[0] == "self" {
+                    return self.follow(&base, rest, found);
+                }
+                let next = self.follow(&base, &rest[..1], found)?;
+                if rest.len() == 1 {
+                    return Some(next);
+                }
+                let mut path = vec!["self".to_owned()];
+                path.extend_from_slice(&rest[1..]);
+                self.follow(&next, &path, found)
+            }
+            // `Type::function`: the type is as far as it goes.
+            _ => Some(base),
+        }
+    }
+
+    /// The path to use `name`, as `module` sees it, in another file of the crate. `None` when it
+    /// comes from GPUI or the prelude, which every file already has.
+    pub fn import(&self, module: &[String], name: &str) -> Option<String> {
+        let here = self.modules.get(module)?;
+        if here.exported.iter().any(|exported| exported == name) {
+            return Some(format!("crate::{}::{name}", module.join("::")));
+        }
+        if let Some(defined) = self.resolve(module, &[name.to_owned()]) {
+            let path = self.shortest(&defined).join("::");
+            return match self.crate_of(&defined).first().map(String::as_str) {
+                None => Some(format!("crate::{path}")),
+                Some("gpui") => None,
+                Some(_) => Some(path),
+            };
+        }
+        let used = here.uses.get(name)?;
+        (used.first()? != "gpui").then(|| used.join("::"))
+    }
+
+    /// The path closest to the root that leads to the same place. The file where something is
+    /// defined is often private, and one of the modules above exports it.
+    fn shortest(&self, defined: &Name) -> Name {
+        let Some(name) = defined.last() else {
+            return defined.clone();
+        };
+        (1..defined.len())
+            .map(|depth| [&defined[..depth], std::slice::from_ref(name)].concat())
+            .find(|path| {
+                let (name, module) = path.split_last().expect("it has at least the name");
+                self.resolve(module, std::slice::from_ref(name)).as_ref() == Some(defined)
+            })
+            .unwrap_or_else(|| defined.clone())
+    }
+
+    /// What a type is called without its aliases, and the arguments the alias gives it.
+    fn behind_alias(&self, name: Name) -> (Name, Option<Type>) {
+        let alias = self.item(&name, |item| match item {
+            Item::Type(alias) if alias.ident == name.last()? => Some(&*alias.ty),
+            _ => None,
+        });
+        match alias {
+            Some(ty @ Type::Path(path)) => {
+                let segments: Vec<_> = segments(&path.path);
+                match self.resolve(&name[..name.len() - 1], &segments) {
+                    Some(target) if target != name => (target, Some(ty.clone())),
+                    _ => (name, None),
+                }
+            }
+            _ => (name, None),
+        }
+    }
+
+    fn item<'a, T>(
+        &'a self,
+        name: &[String],
+        find: impl FnMut(&'a Item) -> Option<T>,
+    ) -> Option<T> {
+        let (_, module) = name.split_last()?;
+        self.modules.get(module)?.items.iter().find_map(find)
+    }
+
+    pub fn enumeration(&self, name: &[String]) -> Option<&ItemEnum> {
+        self.item(name, |item| match item {
+            Item::Enum(item) if item.ident == name.last()? => Some(item),
+            _ => None,
+        })
+    }
+
+    /// The `impl` blocks of a type, with the module each one is in. For an alias such as
+    /// `Base<Mode>`, only those that are for that mode.
+    pub fn impls(&self, name: &Name) -> Vec<(&Name, &ItemImpl)> {
+        let (behind, alias) = self.behind_alias(name.clone());
+        let mode = alias.as_ref().and_then(first_argument);
+        let mut blocks = Vec::new();
+        for (module, content) in &self.modules {
+            // Rust wants them in the crate of the type.
+            if self.crate_of(module) != self.crate_of(name) {
+                continue;
+            }
+            for item in &content.items {
+                let Item::Impl(block) = item else { continue };
+                let Type::Path(ty) = &*block.self_ty else {
+                    continue;
+                };
+                let Some(target) = self.resolve(module, &segments(&ty.path)) else {
+                    continue;
+                };
+                let applies = target == *name
+                    || target == behind
+                        && match (&mode, first_argument(&block.self_ty)) {
+                            (Some(mode), Some(argument)) => self.fits(mode, &argument, block),
+                            _ => true,
+                        };
+                if applies {
+                    blocks.push((module, block));
+                }
+            }
+        }
+        blocks
+    }
+
+    /// Whether `mode` can be the `argument` of a block: it is the same type, or it has the traits
+    /// that the block asks for.
+    fn fits(&self, mode: &str, argument: &str, block: &ItemImpl) -> bool {
+        let Some(generic) = block.generics.type_params().find(|p| p.ident == argument) else {
+            return mode == argument;
+        };
+        generic.bounds.iter().all(|bound| {
+            let TypeParamBound::Trait(bound) = bound else {
+                return true;
+            };
+            let wanted = segments(&bound.path).pop();
+            let items = self.modules.values().flat_map(|module| &module.items);
+            items.into_iter().any(|item| match item {
+                Item::Impl(item) => {
+                    let implemented = item
+                        .trait_
+                        .as_ref()
+                        .and_then(|(_, path, _)| segments(path).pop());
+                    implemented == wanted && last_name(&item.self_ty).as_deref() == Some(mode)
+                }
+                _ => false,
+            })
+        })
+    }
+
+    /// The public methods and functions of a type, in the order they are written.
+    pub fn methods(&self, name: &Name) -> Vec<(&Name, &ImplItemFn)> {
+        let blocks = self.impls(name).into_iter();
+        let own = blocks.filter(|(_, block)| block.trait_.is_none());
+        own.flat_map(|(module, block)| {
+            block.items.iter().filter_map(move |item| match item {
+                ImplItem::Fn(function) if matches!(function.vis, syn::Visibility::Public(_)) => {
+                    Some((module, function))
+                }
+                _ => None,
+            })
+        })
+        .collect()
+    }
+}
+
+fn last_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(path) => segments(&path.path).pop(),
+        _ => None,
+    }
+}
+
+/// `Mode` in `Base<a::Mode>`.
+fn first_argument(ty: &Type) -> Option<String> {
+    let Type::Path(path) = ty else { return None };
+    let PathArguments::AngleBracketed(arguments) = &path.path.segments.last()?.arguments else {
+        return None;
+    };
+    match arguments.args.first()? {
+        GenericArgument::Type(ty) => last_name(ty),
+        _ => None,
+    }
+}
+
+impl Module {
+    fn add_use(&mut self, tree: &UseTree, mut path: Vec<String>, public: bool) {
+        let mut insert = |name: String, path: Vec<String>| {
+            if public {
+                self.exported.push(name.clone());
+            }
+            self.uses.insert(name, path);
+        };
+        match tree {
+            UseTree::Path(tree) => {
+                path.push(tree.ident.to_string());
+                self.add_use(&tree.tree, path, public);
+            }
+            // `use a::b::{self}` is `use a::b`.
+            UseTree::Name(tree) if tree.ident == "self" => {
+                if let Some(name) = path.last().cloned() {
+                    insert(name, path);
+                }
+            }
+            UseTree::Name(tree) => {
+                path.push(tree.ident.to_string());
+                insert(tree.ident.to_string(), path);
+            }
+            UseTree::Rename(tree) => {
+                if tree.ident != "self" {
+                    path.push(tree.ident.to_string());
+                }
+                insert(tree.rename.to_string(), path);
+            }
+            UseTree::Glob(_) => self.globs.push(path),
+            UseTree::Group(tree) => {
+                for tree in &tree.items {
+                    self.add_use(tree, path.clone(), public);
+                }
+            }
+        }
+    }
+
+    fn defines(&self, name: &str) -> bool {
+        self.items.iter().any(|item| match item {
+            Item::Struct(item) => item.ident == name,
+            Item::Enum(item) => item.ident == name,
+            Item::Type(item) => item.ident == name,
+            Item::Trait(item) => item.ident == name,
+            _ => false,
+        })
+    }
+}
+
+pub fn segments(path: &syn::Path) -> Vec<String> {
+    path.segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect()
+}
+
+pub fn text_of(expression: &Expr) -> Option<String> {
+    match expression {
+        Expr::Lit(literal) => match &literal.lit {
+            Lit::Str(text) => Some(text.value()),
+            _ => None,
+        },
+        _ => None,
+    }
+}

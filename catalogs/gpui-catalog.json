@@ -1,0 +1,255 @@
+{
+  "name": "gpui-catalog",
+  "version": "fa24200",
+  "imports": ["gpui::{prelude::*, *}"],
+  "theme": {
+    "color.primary": "crate::styles::tokens::Theme::read(cx).colors.primary",
+    "color.primary_foreground": "crate::styles::tokens::Theme::read(cx).colors.primary_foreground",
+    "color.secondary": "crate::styles::tokens::Theme::read(cx).colors.secondary",
+    "color.secondary_foreground": "crate::styles::tokens::Theme::read(cx).colors.secondary_foreground",
+    "color.destructive": "crate::styles::tokens::Theme::read(cx).colors.destructive",
+    "color.background": "crate::styles::tokens::Theme::read(cx).colors.background",
+    "color.accent": "crate::styles::tokens::Theme::read(cx).colors.accent",
+    "color.border": "crate::styles::tokens::Theme::read(cx).colors.border",
+    "color.ring": "crate::styles::tokens::Theme::read(cx).colors.ring",
+    "radius.md": "crate::styles::tokens::Theme::read(cx).radius.md"
+  },
+  "components": [
+    {
+      "name": "HeadlessButton",
+      "description": "The behavior of a button, unstyled.",
+      "properties": [
+        { "name": "id", "kind": "value", "type": "id", "required": true },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "accessibility_label", "kind": "value", "type": "text" },
+        { "name": "on_click", "kind": "event", "arguments": [{ "name": "event", "type": "&ClickEvent" }] },
+        { "name": "children", "kind": "slot", "many": true },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["crate::headless::button::Button as HeadlessButton"],
+        "create": "HeadlessButton::new({id})",
+        "write": {
+          "id": { "as": "argument", "code": "{value}" },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "accessibility_label": { "as": "method", "code": ".accessibility_label({value})" },
+          "on_click": { "as": "method", "code": ".on_click({handler})" },
+          "children": { "as": "child", "code": ".child({element})" }
+        }
+      }
+    },
+    {
+      "name": "Button",
+      "properties": [
+        { "name": "id", "kind": "value", "type": "id", "required": true },
+        {
+          "name": "variant",
+          "kind": "value",
+          "type": { "choice": ["primary", "secondary", "outline", "ghost", "destructive"] },
+          "default": "primary"
+        },
+        { "name": "size", "kind": "value", "type": { "choice": ["sm", "md", "lg", "icon"] }, "default": "md" },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "accessibility_label", "kind": "value", "type": "text" },
+        { "name": "on_click", "kind": "event", "arguments": [{ "name": "event", "type": "&ClickEvent" }] },
+        { "name": "children", "kind": "slot", "many": true },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["crate::components::button::{Button, ButtonSize, ButtonVariant}"],
+        "create": "Button::new({id})",
+        "write": {
+          "id": { "as": "argument", "code": "{value}" },
+          "variant": {
+            "as": "options",
+            "code": {
+              "primary": ".variant(ButtonVariant::Primary)",
+              "secondary": ".variant(ButtonVariant::Secondary)",
+              "outline": ".variant(ButtonVariant::Outline)",
+              "ghost": ".variant(ButtonVariant::Ghost)",
+              "destructive": ".variant(ButtonVariant::Destructive)"
+            }
+          },
+          "size": {
+            "as": "options",
+            "code": {
+              "sm": ".size(ButtonSize::Sm)",
+              "md": ".size(ButtonSize::Md)",
+              "lg": ".size(ButtonSize::Lg)",
+              "icon": ".size(ButtonSize::Icon)"
+            }
+          },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "accessibility_label": { "as": "method", "code": ".accessibility_label({value})" },
+          "on_click": { "as": "method", "code": ".on_click({handler})" },
+          "children": { "as": "child", "code": ".child({element})" }
+        }
+      },
+      "body": {
+        "element": "HeadlessButton",
+        "properties": {
+          "id": { "property": "id" },
+          "disabled": { "property": "disabled" },
+          "accessibility_label": { "property": "accessibility_label" },
+          "on_click": { "property": "on_click" }
+        },
+        "style": [
+          {
+            "apply": [
+              "gap_2",
+              "flex_shrink_0",
+              { "rounded": { "theme": "radius.md" } },
+              "border_1",
+              { "border_color": "#00000000" },
+              { "font_weight": 500 },
+              "cursor_pointer"
+            ]
+          },
+          { "if": ["focus_visible"], "apply": [{ "border_color": { "theme": "color.ring" } }] },
+          { "if": [{ "is": ["disabled", true] }], "apply": [{ "opacity": 0.5 }, "cursor_not_allowed"] },
+          { "if": [{ "is": ["size", "sm"] }], "apply": [{ "h": { "px": 32 } }, "px_3"] },
+          { "if": [{ "is": ["size", "md"] }], "apply": [{ "h": { "px": 36 } }, "px_4"] },
+          { "if": [{ "is": ["size", "lg"] }], "apply": [{ "h": { "px": 40 } }, "px_6"] },
+          { "if": [{ "is": ["size", "icon"] }], "apply": [{ "size": { "px": 36 } }] },
+          {
+            "if": [{ "is": ["variant", "primary"] }],
+            "apply": [{ "bg": { "theme": "color.primary" } }, { "text_color": { "theme": "color.primary_foreground" } }]
+          },
+          {
+            "if": [{ "is": ["variant", "primary"] }, "hover"],
+            "apply": [{ "bg": { "theme": "color.primary", "opacity": 0.9 } }]
+          },
+          {
+            "if": [{ "is": ["variant", "secondary"] }],
+            "apply": [{ "bg": { "theme": "color.secondary" } }, { "text_color": { "theme": "color.secondary_foreground" } }]
+          },
+          {
+            "if": [{ "is": ["variant", "secondary"] }, "hover"],
+            "apply": [{ "bg": { "theme": "color.secondary", "opacity": 0.8 } }]
+          },
+          {
+            "if": [{ "is": ["variant", "outline"] }],
+            "apply": [{ "border_color": { "theme": "color.border" } }, { "bg": { "theme": "color.background" } }]
+          },
+          { "if": [{ "is": ["variant", "outline"] }, "hover"], "apply": [{ "bg": { "theme": "color.accent" } }] },
+          { "if": [{ "is": ["variant", "ghost"] }, "hover"], "apply": [{ "bg": { "theme": "color.accent" } }] },
+          {
+            "if": [{ "is": ["variant", "destructive"] }],
+            "apply": [{ "bg": { "theme": "color.destructive" } }, { "text_color": "#ffffff" }]
+          },
+          {
+            "if": [{ "is": ["variant", "destructive"] }, "hover"],
+            "apply": [{ "bg": { "theme": "color.destructive", "opacity": 0.9 } }]
+          }
+        ],
+        "slots": { "children": [{ "slot": "children" }] }
+      }
+    },
+    {
+      "name": "Input",
+      "properties": [
+        { "name": "state", "kind": "state" },
+        { "name": "placeholder", "kind": "value", "type": "text" },
+        { "name": "default_value", "kind": "value", "type": "text" },
+        { "name": "accessibility_label", "kind": "value", "type": "text" },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "invalid", "kind": "value", "type": "bool", "default": false },
+        { "name": "on_change", "kind": "event" },
+        { "name": "on_enter", "kind": "event" },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["crate::components::input::{Input, InputEvent, TextInput}"],
+        "create": "Input::new(&{state})",
+        "write": {
+          "state": { "as": "keep", "type": "Entity<TextInput>", "create": "cx.new(|cx| TextInput::new(cx){chain})" },
+          "placeholder": { "as": "method", "on": "state", "code": ".placeholder({value})" },
+          "default_value": { "as": "method", "on": "state", "code": ".default_value({value})" },
+          "accessibility_label": { "as": "method", "on": "state", "code": ".label({value})" },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "invalid": { "as": "method", "code": ".invalid({value})" },
+          "on_change": { "as": "subscribe", "on": "state", "event": "InputEvent", "pattern": "InputEvent::Change" },
+          "on_enter": { "as": "subscribe", "on": "state", "event": "InputEvent", "pattern": "InputEvent::Enter" }
+        }
+      }
+    },
+    {
+      "name": "Select",
+      "properties": [
+        { "name": "id", "kind": "value", "type": "id", "required": true },
+        { "name": "accessibility_label", "kind": "value", "type": "text", "required": true },
+        {
+          "name": "options",
+          "kind": "value",
+          "type": {
+            "list": [
+              { "name": "value", "kind": "value", "type": "text", "required": true },
+              { "name": "label", "kind": "value", "type": "text", "required": true }
+            ]
+          }
+        },
+        { "name": "value", "kind": "value", "type": "text" },
+        { "name": "placeholder", "kind": "value", "type": "text", "default": "Choose an option" },
+        { "name": "disabled", "kind": "value", "type": "bool", "default": false },
+        { "name": "invalid", "kind": "value", "type": "bool", "default": false },
+        { "name": "on_change", "kind": "event", "arguments": [{ "name": "value", "type": "&SharedString" }] },
+        { "name": "style", "kind": "style" }
+      ],
+      "code": {
+        "imports": ["crate::components::select::Select"],
+        "create": "Select::new({id}, {accessibility_label})",
+        "write": {
+          "id": { "as": "argument", "code": "{value}" },
+          "accessibility_label": { "as": "argument", "code": "{value}" },
+          "options": {
+            "as": "items",
+            "code": ".option({item})",
+            "item": {
+              "create": "{value}, {label}",
+              "write": {
+                "value": { "as": "argument", "code": "{value}" },
+                "label": { "as": "argument", "code": "{value}" }
+              }
+            }
+          },
+          "value": { "as": "method", "code": ".value({value})" },
+          "placeholder": { "as": "method", "code": ".placeholder({value})" },
+          "disabled": { "as": "method", "code": ".disabled({value})" },
+          "invalid": { "as": "method", "code": ".invalid({value})" },
+          "on_change": { "as": "method", "code": ".on_change({handler})" }
+        }
+      }
+    },
+    {
+      "name": "Dialog",
+      "description": "It has to be rendered even when closed, so that it can return the focus.",
+      "properties": [
+        { "name": "id", "kind": "value", "type": "id", "required": true },
+        { "name": "accessibility_label", "kind": "value", "type": "text", "required": true },
+        { "name": "handle", "kind": "state" },
+        { "name": "closable", "kind": "value", "type": "bool", "default": true },
+        {
+          "name": "on_open_change",
+          "kind": "event",
+          "arguments": [{ "name": "open", "type": "bool" }, { "name": "reason", "type": "DialogChangeReason" }]
+        },
+        { "name": "children", "kind": "slot", "many": true },
+        { "name": "style", "kind": "style" }
+      ],
+      "commands": ["open", "close"],
+      "code": {
+        "imports": ["crate::components::dialog::{Dialog, DialogHandle}", "crate::headless::dialog::DialogChangeReason"],
+        "create": "Dialog::new({id}, {accessibility_label}, &{handle})",
+        "write": {
+          "id": { "as": "argument", "code": "{value}" },
+          "accessibility_label": { "as": "argument", "code": "{value}" },
+          "handle": { "as": "keep", "type": "DialogHandle", "create": "DialogHandle::new(false)" },
+          "closable": { "as": "method", "code": ".closable({value})" },
+          "on_open_change": { "as": "method", "code": ".on_open_change({handler})" },
+          "children": { "as": "child", "code": ".child({element})" }
+        },
+        "commands": { "open": "{handle}.open(window, cx);", "close": "{handle}.close(window, cx);" }
+      }
+    }
+  ]
+}
