@@ -13,7 +13,10 @@ use std::{
 
 use syn::Signature;
 
-use super::ty::{Float, Ty, Whole};
+use super::{
+    ty::{Float, Ty, Whole},
+    wait::Task,
+};
 use crate::{Color, Content, Length, StyleRule, read::source::Name};
 
 pub type Shared<T> = Rc<RefCell<T>>;
@@ -59,6 +62,8 @@ pub enum Value<'a> {
     /// `Rc` and `Arc`.
     Counted(Rc<Value<'a>>),
     Weak(Weak<Value<'a>>),
+    /// What an `async` gives, that is followed when someone waits for it.
+    Task(Rc<Task<'a>>),
     /// What can change even when it is not `mut`.
     Cell(Rc<Cell<'a>>),
     /// A `DefaultHasher`, while all that it was given is known.
@@ -398,11 +403,46 @@ impl<'a> At<'a> {
 
     /// Takes the last name out, unless someone can still ask for it.
     pub fn leave(&self) -> Option<Value<'a>> {
-        if Rc::strong_count(&self.scope) > 1 {
+        if Rc::strong_count(&self.scope) > 1 && !self.is_only_of_its_own() {
             return None;
         }
         let last = self.scope.names.borrow_mut().pop()?;
         Some(last.value.replace(Value::Unknown))
+    }
+
+    /// Whether the others that have this scope are what its own names have: a closure, or an
+    /// `async`, that only looks at them. They end with it.
+    fn is_only_of_its_own(&self) -> bool {
+        // How many times each scope is had from here.
+        let mut seen: Vec<(Rc<Scope<'a>>, usize)> = vec![(self.scope.clone(), 1)];
+        let mut see = |at: &At<'a>| {
+            let mut scope = at.scope.clone();
+            loop {
+                if let Some(it) = seen.iter_mut().find(|it| Rc::ptr_eq(&it.0, &scope)) {
+                    it.1 += 1;
+                    break;
+                }
+                seen.push((scope.clone(), 1));
+                match &scope.parent {
+                    Some(parent) => scope = parent.clone(),
+                    None => break,
+                }
+            }
+        };
+        for local in &*self.scope.names.borrow() {
+            local.value.borrow().each_scope(&mut see);
+        }
+        // What is around it is of others too.
+        let mut around = Vec::new();
+        let mut parent = self.scope.parent.as_ref();
+        while let Some(it) = parent {
+            around.push(Rc::as_ptr(it));
+            parent = it.parent.as_ref();
+        }
+        seen.iter().all(|(scope, times)| {
+            // The one of this list, and the one of `scope` here.
+            around.contains(&Rc::as_ptr(scope)) || Rc::strong_count(scope) == times + 1
+        })
     }
 
     fn local<T>(&self, name: &str, get: impl Fn(&Local<'a>) -> T) -> Option<T> {
@@ -741,6 +781,39 @@ impl<'a> Value<'a> {
             Self::Struct(value) => Some(&value.ty),
             Self::Variant(value) => Some(&value.ty),
             _ => None,
+        }
+    }
+
+    /// The scopes that it has, when nobody else has it.
+    fn each_scope(&self, see: &mut dyn FnMut(&At<'a>)) {
+        match self {
+            Self::Closure(it) if Rc::strong_count(it) == 1 => see(&it.at),
+            Self::Task(it) if Rc::strong_count(it) == 1 => it.each_scope(see),
+            Self::Option(Some(it)) | Self::Good(it) | Self::Error(it) | Self::Counted(it)
+                if Rc::strong_count(it) == 1 =>
+            {
+                it.each_scope(see);
+            }
+            Self::Cell(it) if Rc::strong_count(it) == 1 => it.value.borrow().each_scope(see),
+            Self::Tuple(it) if Rc::strong_count(it) == 1 => {
+                it.iter().for_each(|it| it.each_scope(see));
+            }
+            Self::List(it) if Rc::strong_count(it) == 1 => {
+                it.values.borrow().iter().for_each(|it| it.each_scope(see));
+            }
+            Self::Struct(it) if Rc::strong_count(it) == 1 => {
+                it.fields
+                    .borrow()
+                    .iter()
+                    .for_each(|it| it.1.each_scope(see));
+            }
+            Self::Map(it) if Rc::strong_count(it) == 1 => {
+                it.borrow()
+                    .entries
+                    .iter()
+                    .for_each(|it| it.1.each_scope(see));
+            }
+            _ => {}
         }
     }
 

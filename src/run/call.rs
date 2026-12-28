@@ -5,13 +5,14 @@ use std::rc::Rc;
 use syn::{Expr, FnArg, Item, PathArguments, ReturnType, Type};
 
 use super::{
-    eval::{Exit, Machine, Result, bare, is_loose, is_place, literal, member},
+    eval::{Exit, Machine, Result, bare, does_more, is_loose, is_place, literal, member},
     generic::{self, Open, open_names, tell},
     gone::takes_it,
     index::{Constant, bare as bare_type, path_of},
     native,
     ty::{ANY, ARRAY, CALL, EACH, Float, SLICE, TUPLE, Ty, Whole},
     value::{At, Fields, Function, Generics, Gone, Kind, Shared, Value, Values, Variant, shared},
+    wait::{Body, Code, Task},
 };
 use crate::read::source::{Name, segments};
 
@@ -215,6 +216,12 @@ impl<'a> Machine<'a> {
                 }
                 PathArguments::AngleBracketed(given) => {
                     for it in &given.args {
+                        if let syn::GenericArgument::AssocType(it) = it
+                            && matches!(&name[..], "Future" | "IntoFuture")
+                            && it.ident == "Output"
+                        {
+                            return Ty::new("Future", vec![self.ty(&it.ty, at)]);
+                        }
                         if let syn::GenericArgument::AssocType(it) = it
                             && it.ident == "Item"
                         {
@@ -867,7 +874,10 @@ impl<'a> Machine<'a> {
         };
         let turbofish = given.first().unwrap_or(&ANY);
         let wanted = native::wanted_of(&name, want, turbofish);
-        let receiver = self.eval_as(&it.receiver, at, &wanted)?;
+        let receiver = match is_place(&it.receiver) && does_more(&it.receiver) {
+            true => self.place(&it.receiver, at)?,
+            false => self.eval_as(&it.receiver, at, &wanted)?,
+        };
         let read = receiver.read();
 
         // What is behind it can have the method too.
@@ -911,7 +921,7 @@ impl<'a> Machine<'a> {
             let types = self.parameters(&function);
             let arguments = self.arguments(&it.args, at, &types)?;
             let this = function.sig.receiver();
-            let changes = this.is_some_and(|it| it.reference.is_some() && it.mutability.is_some());
+            let changes = this.is_some_and(|it| referred(it) == Some(true));
             let this = if !changes {
                 let this = self.moved(&there.read());
                 drop((there, receiver));
@@ -920,7 +930,7 @@ impl<'a> Machine<'a> {
                 there
             } else if matches!(receiver, Value::Place(_)) {
                 receiver
-            } else if is_place(&it.receiver) {
+            } else if is_place(&it.receiver) && !does_more(&it.receiver) {
                 self.place(&it.receiver, at)?
             } else {
                 there
@@ -941,7 +951,7 @@ impl<'a> Machine<'a> {
             let takes = function
                 .sig
                 .receiver()
-                .is_some_and(|it| it.reference.is_none() && !matches!(*it.ty, Type::Reference(_)));
+                .is_some_and(|it| referred(it).is_none());
             if takes {
                 self.moves_out(&it.receiver, &this, at)?;
             }
@@ -956,7 +966,11 @@ impl<'a> Machine<'a> {
         let there = match there {
             there @ Value::Place(_) => there,
             // What is not shared can only change where it is.
-            there if native::changes(&there, &name) && is_place(&it.receiver) => {
+            there
+                if native::changes(&there, &name)
+                    && is_place(&it.receiver)
+                    && !does_more(&it.receiver) =>
+            {
                 match self.place(&it.receiver, at)? {
                     Value::Unknown => there,
                     place => place,
@@ -995,6 +1009,13 @@ impl<'a> Machine<'a> {
         match bare(expression) {
             Expr::Unary(it) if matches!(it.op, syn::UnOp::Deref(_)) => self.known(&it.expr, at),
             Expr::Try(it) => self.known(&it.expr, at).arg(0).clone(),
+            Expr::Await(it) => {
+                let future = self.known(&it.base, at);
+                match future.held().is("Future") {
+                    true => future.held().arg(0).clone(),
+                    false => ANY.clone(),
+                }
+            }
             Expr::Cast(it) => self.ty(&it.ty, at),
             Expr::Lit(it) => type_unless_loose(&literal(&it.lit, &ANY)),
             Expr::Array(it) => {
@@ -1124,7 +1145,11 @@ impl<'a> Machine<'a> {
             return ANY.clone();
         }
         let at = self.inside_function(function);
-        self.returned(&function.sig.output, &at)
+        let returns = self.returned(&function.sig.output, &at);
+        match function.sig.asyncness {
+            Some(_) => Ty::new("Future", vec![returns]),
+            None => returns,
+        }
     }
 
     pub fn structure(&mut self, it: &'a syn::ExprStruct, at: &At<'a>, want: &Ty) -> Result<'a> {
@@ -1247,7 +1272,11 @@ impl<'a> Machine<'a> {
                 };
                 at.returns = Rc::new(returns.clone());
                 let body = &closure.code.body;
+                let is_async = closure.code.asyncness.is_some();
                 drop(closure);
+                if is_async {
+                    return Ok(Task::value(Code::Body(Body::Expr(body), at), returns));
+                }
                 self.deeper(&returns, |machine| {
                     let value = machine.value(body, &at, &returns);
                     machine.leave(&at, value)
@@ -1292,7 +1321,11 @@ impl<'a> Machine<'a> {
     }
 
     /// Runs the code of a function, where `return` ends.
-    fn deeper(&mut self, returns: &Ty, run: impl FnOnce(&mut Self) -> Result<'a>) -> Result<'a> {
+    pub fn deeper(
+        &mut self,
+        returns: &Ty,
+        run: impl FnOnce(&mut Self) -> Result<'a>,
+    ) -> Result<'a> {
         self.depth += 1;
         if self.depth > DEEPEST {
             self.depth -= 1;
@@ -1308,6 +1341,12 @@ impl<'a> Machine<'a> {
     }
 
     pub fn function(&mut self, it: &Function<'a>, arguments: Values<'a>, want: &Ty) -> Result<'a> {
+        let is_async = it.sig.asyncness.is_some();
+        let want = match want.is("Future") && is_async {
+            true => want.arg(0),
+            false if is_async => &ANY,
+            false => want,
+        };
         let receiver = arguments.first().filter(|_| it.sig.receiver().is_some());
         let receiver = receiver.map(|it| type_of(&it.open()));
         let mut this = it.this.clone();
@@ -1374,6 +1413,9 @@ impl<'a> Machine<'a> {
             _ => returns.with(want.clone()),
         };
         at.returns = Rc::new(returns.clone());
+        if is_async {
+            return Ok(Task::value(Code::Body(Body::Block(it.body), at), returns));
+        }
         let value = self.deeper(&returns, |machine| {
             let value = machine.block(it.body, &at, &returns);
             machine.leave(&at, value)
@@ -1514,6 +1556,12 @@ impl<'a> Machine<'a> {
                     false => value,
                 }
             }
+            Value::Task(task) if ty.is("Future") => {
+                if task.returns.borrow().is_any() {
+                    task.returns.replace(ty.arg(0).clone());
+                }
+                value
+            }
             Value::Cell(cell) => {
                 let inside = cell.value.borrow().clone();
                 if self.is_typed(&inside, ty.arg(0)) {
@@ -1544,6 +1592,7 @@ impl<'a> Machine<'a> {
             Value::List(list) => list.get(0).is_some_and(|it| self.is_typed(&it, &ty.item())),
             Value::Counted(it) => self.is_typed(it, ty.arg(0)),
             Value::Cell(it) => self.is_typed(&it.value.borrow(), ty.arg(0)),
+            Value::Task(it) => it.returns.borrow().is_any(),
             _ => false,
         }
     }
@@ -1638,6 +1687,24 @@ fn type_unless_loose(value: &Value) -> Ty {
     }
 }
 
+/// Whether a function changes the one it is called on, or nothing when it takes it.
+fn referred(it: &syn::Receiver) -> Option<bool> {
+    let mut ty = &*it.ty;
+    // `Pin<&mut Self>`.
+    while let Some(path) = path_of(ty)
+        && let Some(last) = path.segments.last()
+        && last.ident == "Pin"
+        && let PathArguments::AngleBracketed(given) = &last.arguments
+        && let Some(syn::GenericArgument::Type(inside)) = given.args.first()
+    {
+        ty = inside;
+    }
+    match ty {
+        Type::Reference(it) => Some(it.mutability.is_some()),
+        _ => it.reference.as_ref().map(|_| it.mutability.is_some()),
+    }
+}
+
 pub fn type_of(value: &Value) -> Ty {
     let one = |name: &str| Ty::new(name, Vec::new());
     match value {
@@ -1672,6 +1739,7 @@ pub fn type_of(value: &Value) -> Ty {
         }
         Value::Tuple(values) => Ty::new(TUPLE, values.iter().map(type_of).collect()),
         Value::Unit => one(TUPLE),
+        Value::Task(it) => Ty::new("Future", vec![it.returns.borrow().clone()]),
         _ => value.ty().cloned().unwrap_or_default(),
     }
 }

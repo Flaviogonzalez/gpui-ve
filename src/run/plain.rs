@@ -142,6 +142,13 @@ impl<'a> Plain<'a> {
                     _ => parse_quote! { (#arguments) },
                 })
             }
+            "pin" => Some(parse_quote! { pin(#tokens) }),
+            "ready" => Some(parse_quote! {
+                match #tokens {
+                    ::std::task::Poll::Ready(it) => it,
+                    ::std::task::Poll::Pending => return ::std::task::Poll::Pending,
+                }
+            }),
             "concat" => {
                 let texts = arguments(tokens)?.into_iter();
                 let texts = texts.map(|it| match it {

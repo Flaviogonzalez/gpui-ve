@@ -99,6 +99,9 @@ impl<'a> Machine<'a> {
         let places = given.clone();
         // Without the first ones, so that nothing is counted twice.
         given = given.iter().map(Value::read).collect();
+        if let Some(value) = self.task_function(before, of_name, last, &places)? {
+            return Ok(value);
+        }
         if let Some(value) = self.io_function(of_name, last, &places)? {
             return Ok(value);
         }

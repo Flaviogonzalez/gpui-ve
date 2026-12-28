@@ -18,6 +18,7 @@ use super::{
     native,
     ty::{ANY, Float, Ty, Whole},
     value::{At, Closure, Kind, Place, Range, Shared, Value, Values, item},
+    wait::{Body, Code, Frame, Plan, Running, Task, Where},
 };
 use crate::{Length, read::source::Name};
 
@@ -31,6 +32,8 @@ pub enum Exit<'a> {
     /// With the name of its loop.
     Break(Option<String>, Value<'a>),
     Continue(Option<String>),
+    /// Its `async` has to wait.
+    Wait,
     /// It can't be followed any more.
     Stop(String),
 }
@@ -50,6 +53,9 @@ pub struct Machine<'a> {
     pub(super) gone: Shared<Values<'a>>,
     /// What is never let go.
     pub(super) kept: Values<'a>,
+    /// The `async` that is being followed, and what is known of each one.
+    pub(super) running: Option<Running<'a>>,
+    pub(super) plans: HashMap<Where, Rc<Plan>>,
     pub(super) steps: usize,
     pub(super) depth: usize,
 }
@@ -64,6 +70,8 @@ impl<'a> Machine<'a> {
             later: HashMap::new(),
             gone: Shared::default(),
             kept: Vec::new(),
+            running: None,
+            plans: HashMap::new(),
             steps: 0,
             depth: 0,
         }
@@ -100,7 +108,43 @@ impl<'a> Machine<'a> {
 
     pub fn eval_as(&mut self, expression: &'a Expr, at: &At<'a>, want: &Ty) -> Result<'a> {
         self.step()?;
+        if self.running.is_none() {
+            return self.expression(expression, at, want);
+        }
+        let is_kept = self.keeps(expression);
+        if is_kept && let Some(value) = self.had(expression, false) {
+            return Ok(value);
+        }
+        let value = self.expression(expression, at, want);
+        if !matches!(value, Err(Exit::Wait)) {
+            self.forget(expression);
+        }
+        if let (true, Ok(value)) = (is_kept, &value) {
+            self.keep(expression, false, value);
+        }
+        value
+    }
+
+    fn expression(&mut self, expression: &'a Expr, at: &At<'a>, want: &Ty) -> Result<'a> {
+        let place = Where::Expr(expression);
         Ok(match expression {
+            Expr::Await(it) => self.wait(expression, &it.base, at, want)?,
+            Expr::Async(it) => {
+                let mut inside = match it.capture {
+                    Some(_) => {
+                        let mut names = Names(BTreeSet::new());
+                        syn::visit::Visit::visit_block(&mut names, &it.block);
+                        self.captured(names, at)
+                    }
+                    None => at.clone(),
+                };
+                let returns = match want.is("Future") {
+                    true => want.arg(0).clone(),
+                    false => ANY.clone(),
+                };
+                inside.returns = Rc::new(returns.clone());
+                Task::value(Code::Body(Body::Block(&it.block), inside), returns)
+            }
             Expr::Paren(it) => self.eval_as(&it.expr, at, want)?,
             Expr::Group(it) => self.eval_as(&it.expr, at, want)?,
             Expr::Reference(it) if it.mutability.is_some() => self.place(&it.expr, at)?,
@@ -122,7 +166,14 @@ impl<'a> Machine<'a> {
             Expr::Struct(it) => self.structure(it, at, want)?,
             Expr::Closure(it) => Value::Closure(Rc::new(Closure {
                 code: it,
-                at: self.captured(it, at),
+                at: match it.capture {
+                    Some(_) => {
+                        let mut names = Names(BTreeSet::new());
+                        syn::visit::Visit::visit_expr(&mut names, &it.body);
+                        self.captured(names, at)
+                    }
+                    None => at.clone(),
+                },
             })),
             Expr::Block(it) => {
                 let value = self.block(&it.block, at, want);
@@ -138,19 +189,34 @@ impl<'a> Machine<'a> {
             Expr::Unsafe(it) => self.block(&it.block, at, want)?,
             Expr::Const(it) => self.block(&it.block, at, want)?,
             Expr::If(it) => {
-                let inside = at.inside();
-                // What is not known is not there: it is what a component looks like at rest.
-                if self.condition(&it.cond, &inside, Some((&it.then_branch, want)))? == Some(true) {
+                let (inside, holds) = match self.back(place) {
+                    Some(Frame::Then(inside)) => (inside, true),
+                    Some(_) => (at.clone(), false),
+                    None => {
+                        let inside = at.inside();
+                        // What is not known is not there: it is what a component looks like at
+                        // rest.
+                        let then = Some((&it.then_branch, want));
+                        let holds = self.condition(&it.cond, &inside, then)? == Some(true);
+                        self.forget(expression);
+                        (inside, holds)
+                    }
+                };
+                if holds {
                     let value = self.block(&it.then_branch, &inside, want);
+                    let value = self.stays(place, value, || Frame::Then(inside.clone()));
                     self.leave(&inside, value)?
                 } else {
                     match &it.else_branch {
-                        Some((_, other)) => self.value(other, at, want)?,
+                        Some((_, other)) => {
+                            let value = self.value(other, at, want);
+                            self.stays(place, value, || Frame::Else)?
+                        }
                         None => Value::Unit,
                     }
                 }
             }
-            Expr::Match(it) => self.arms(it, at, want)?,
+            Expr::Match(it) => self.arms(expression, it, at, want)?,
             Expr::Let(_) => Value::known(self.condition(expression, at, None)?),
             Expr::Unary(it) => self.unary(it, at, want)?,
             Expr::Binary(it) => self.binary(it, at, want)?,
@@ -233,18 +299,42 @@ impl<'a> Machine<'a> {
                     Value::Variant(it) if it.name == "Continue" => {
                         it.fields.first().map_or(Value::Unit, |it| it.1.clone())
                     }
+                    Value::Variant(it) if it.ty.is("Poll") => match native::tried(&it) {
+                        Ok(value) => value,
+                        Err((error, is_some)) => {
+                            let returns = at.returns.arg(0);
+                            let returns = if is_some { returns.arg(0) } else { returns };
+                            let error = self.convert(error, returns.arg(1))?;
+                            return Err(Exit::Return(native::failed(error, is_some)));
+                        }
+                    },
                     value @ Value::Variant(_) => return Err(Exit::Return(value)),
                     _ => Value::Unknown,
                 }
             }
             Expr::ForLoop(it) => {
-                let values = self.value(&it.expr, at, &ANY)?;
-                let values = self.iter(values)?;
-                while let Some(value) = self.next(&values)? {
-                    let inside = at.inside();
-                    self.fits(&it.pat, &value, &inside)?;
-                    drop(value);
+                let (values, mut turn) = match self.back(place) {
+                    Some(Frame::For(values, inside)) => (values, Some(inside)),
+                    _ => {
+                        let values = self.value(&it.expr, at, &ANY)?;
+                        (self.iter(values)?, None)
+                    }
+                };
+                loop {
+                    let inside = match turn.take() {
+                        Some(inside) => inside,
+                        None => {
+                            let Some(value) = self.next(&values)? else {
+                                break;
+                            };
+                            let inside = at.inside();
+                            self.fits(&it.pat, &value, &inside)?;
+                            inside
+                        }
+                    };
                     let turn = self.turn(&it.body, &inside, &it.label);
+                    let turn =
+                        self.stays(place, turn, || Frame::For(values.clone(), inside.clone()));
                     if self.leave(&inside, turn)?.is_some() {
                         break;
                     }
@@ -253,10 +343,21 @@ impl<'a> Machine<'a> {
             }
             Expr::While(it) => {
                 loop {
-                    let inside = at.inside();
-                    if self.condition(&it.cond, &inside, Some((&it.body, &ANY)))? != Some(true)
-                        || self.turn(&it.body, &inside, &it.label)?.is_some()
-                    {
+                    let inside = match self.back(place) {
+                        Some(Frame::Then(inside)) => inside,
+                        _ => {
+                            let inside = at.inside();
+                            let then = Some((&it.body, &ANY));
+                            if self.condition(&it.cond, &inside, then)? != Some(true) {
+                                break;
+                            }
+                            self.forget(expression);
+                            inside
+                        }
+                    };
+                    let turn = self.turn(&it.body, &inside, &it.label);
+                    let turn = self.stays(place, turn, || Frame::Then(inside.clone()));
+                    if turn?.is_some() {
                         break;
                     }
                 }
@@ -273,13 +374,8 @@ impl<'a> Machine<'a> {
 
     /// Where a closure sees its names. One that is `move` takes them with it, so what it copies
     /// changes on its own.
-    fn captured(&self, code: &'a syn::ExprClosure, at: &At<'a>) -> At<'a> {
-        if code.capture.is_none() {
-            return at.clone();
-        }
+    fn captured(&self, names: Names, at: &At<'a>) -> At<'a> {
         let inside = at.alone();
-        let mut names = Names(BTreeSet::new());
-        syn::visit::Visit::visit_expr(&mut names, &code.body);
         for name in names.0 {
             if let Some(value) = at.get(&name) {
                 if self.index.counts {
@@ -364,7 +460,31 @@ impl<'a> Machine<'a> {
     }
 
     /// A `&mut` to what is written there.
+    /// The same, for something that has to have a type there.
+    fn place_as(&mut self, to: &'a Expr, at: &At<'a>, want: &Ty) -> Result<'a> {
+        if !does_more(to) {
+            self.eval_as(to, at, want)?;
+        }
+        self.place(to, at)
+    }
+
     pub fn place(&mut self, to: &'a Expr, at: &At<'a>) -> Result<'a> {
+        if self.running.is_none() || !is_place(to) {
+            return self.place_of(to, at);
+        }
+        let is_kept = self.keeps(to);
+        if is_kept && let Some(place) = self.had(to, true) {
+            return Ok(place);
+        }
+        let place = self.place_of(to, at)?;
+        self.forget(to);
+        if is_kept {
+            self.keep(to, true, &place);
+        }
+        Ok(place)
+    }
+
+    fn place_of(&mut self, to: &'a Expr, at: &At<'a>) -> Result<'a> {
         let place = |place| Value::Place(Rc::new(place));
         Ok(match bare(to) {
             Expr::Path(it) => {
@@ -527,14 +647,37 @@ impl<'a> Machine<'a> {
     }
 
     pub fn block(&mut self, block: &'a syn::Block, at: &At<'a>, want: &Ty) -> Result<'a> {
-        let at = at.inside();
-        let value = self.statements(block, &at, want);
+        let mut from = 0;
+        if !self.waits_in(Where::Block(block)) {
+            let at = at.inside();
+            let value = self.statements(block, &at, want, &mut from);
+            return self.leave(&at, value);
+        }
+        let at = match self.back(Where::Block(block)) {
+            Some(Frame::Block(at, index)) => {
+                from = index;
+                at
+            }
+            _ => at.inside(),
+        };
+        let value = self.statements(block, &at, want, &mut from);
+        let value = self.stays(Where::Block(block), value, || {
+            Frame::Block(at.clone(), from)
+        });
         self.leave(&at, value)
     }
 
-    fn statements(&mut self, block: &'a syn::Block, at: &At<'a>, want: &Ty) -> Result<'a> {
+    /// From one of them on, and says which one it is following.
+    fn statements(
+        &mut self,
+        block: &'a syn::Block,
+        at: &At<'a>,
+        want: &Ty,
+        from: &mut usize,
+    ) -> Result<'a> {
         let mut last = Value::Unit;
-        for (index, statement) in block.stmts.iter().enumerate() {
+        for (index, statement) in block.stmts.iter().enumerate().skip(*from) {
+            *from = index;
             last = Value::Unit;
             match statement {
                 Stmt::Local(local) => {
@@ -559,8 +702,12 @@ impl<'a> Machine<'a> {
                             want,
                         )),
                     };
-                    let mut value = self.typed_value(&init.expr, at, &ty)?;
-                    if native::has_ref(&local.pat) && !matches!(value, Value::Place(_)) {
+                    let has_ref = native::has_ref(&local.pat);
+                    let mut value = match has_ref && does_more(&init.expr) {
+                        true => self.place(&init.expr, at)?,
+                        false => self.typed_value(&init.expr, at, &ty)?,
+                    };
+                    if has_ref && !matches!(value, Value::Place(_)) && !does_more(&init.expr) {
                         value = self.place(&init.expr, at)?;
                     }
                     let fits = self.fits(&local.pat, &value, at)?;
@@ -617,10 +764,10 @@ impl<'a> Machine<'a> {
                     ty = self.later(&it.pat, Rest::Statements(&block.stmts), at, want);
                     ty = known.with(ty);
                 }
-                let mut value = self.eval_as(&it.expr, at, &ty)?;
-                if native::has_ref(&it.pat) && is_place(&it.expr) {
-                    value = self.place(&it.expr, at)?;
-                }
+                let value = match native::has_ref(&it.pat) && is_place(&it.expr) {
+                    true => self.place_as(&it.expr, at, &ty)?,
+                    false => self.eval_as(&it.expr, at, &ty)?,
+                };
                 let is_owner = takes_all(&it.pat) && self.is_owner(&it.expr, &value, at);
                 let fits = self.fits(&it.pat, &value, at)?;
                 if is_owner && fits == Some(true) {
@@ -642,7 +789,19 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn arms(&mut self, it: &'a syn::ExprMatch, at: &At<'a>, want: &Ty) -> Result<'a> {
+    fn arms(
+        &mut self,
+        expression: &'a Expr,
+        it: &'a syn::ExprMatch,
+        at: &At<'a>,
+        want: &Ty,
+    ) -> Result<'a> {
+        let place = Where::Expr(expression);
+        if let Some(Frame::Arm(inside, index)) = self.back(place) {
+            let value = self.value(&it.arms[index].body, &inside, want);
+            let value = self.stays(place, value, || Frame::Arm(inside.clone(), index));
+            return self.leave(&inside, value);
+        }
         let mut ty = self.known(&it.expr, at);
         if !self.is_whole(&ty) {
             for arm in &it.arms {
@@ -650,12 +809,13 @@ impl<'a> Machine<'a> {
                 ty = ty.with(found);
             }
         }
-        let mut value = self.eval_as(&it.expr, at, &ty)?;
-        if is_place(&it.expr) && it.arms.iter().any(|arm| native::has_ref(&arm.pat)) {
-            value = self.place(&it.expr, at)?;
-        }
+        let has_ref = it.arms.iter().any(|arm| native::has_ref(&arm.pat));
+        let value = match is_place(&it.expr) && has_ref {
+            true => self.place_as(&it.expr, at, &ty)?,
+            false => self.eval_as(&it.expr, at, &ty)?,
+        };
         let is_owner = self.is_owner(&it.expr, &value, at);
-        for arm in &it.arms {
+        for (index, arm) in it.arms.iter().enumerate() {
             let inside = at.inside();
             if self.fits(&arm.pat, &value, &inside)? != Some(true) {
                 continue;
@@ -670,7 +830,9 @@ impl<'a> Machine<'a> {
             }
             // It is of who takes it, and not of the `match`.
             drop(value);
+            self.forget(expression);
             let value = self.value(&arm.body, &inside, want);
+            let value = self.stays(place, value, || Frame::Arm(inside.clone(), index));
             return self.leave(&inside, value);
         }
         Ok(Value::Unknown)
@@ -801,7 +963,15 @@ impl<'a> Machine<'a> {
         } else {
             want
         };
-        let mut left = self.value(&it.left, at, want)?.read();
+        // Where it is, only once, and what is there when the other side is already known.
+        let to = match assigns {
+            true => Some(self.place(&it.left, at)?),
+            false => None,
+        };
+        let mut left = match &to {
+            Some(to) => to.read(),
+            None => self.value(&it.left, at, want)?.read(),
+        };
         if name.is_empty() {
             match (it.op, left.truth()) {
                 (BinOp::And(_), Some(false)) => return Ok(Value::Bool(false)),
@@ -811,6 +981,9 @@ impl<'a> Machine<'a> {
         }
         let right = if is_shift { &ANY } else { want };
         let right = self.value(&it.right, at, right)?.read();
+        if let Some(to) = &to {
+            left = to.read();
+        }
         match it.op {
             BinOp::And(_) => {
                 return Ok(Value::known(match (left.truth(), right.truth()) {
@@ -852,15 +1025,15 @@ impl<'a> Machine<'a> {
             // What `or_default` left there, that is known now.
             if let Value::Default = left {
                 left = self.default_of(&type_of(&right))?;
-                self.assign(&it.left, left.clone(), at)?;
+                match &to {
+                    Some(Value::Place(to)) => to.write(left.clone()),
+                    _ => self.assign(&it.left, left.clone(), at)?,
+                }
             }
             let by_itself = format!("{name}_assign");
             if let Some(function) = self.own_function(&left, &by_itself) {
-                let mut place = self.place(&it.left, at)?;
-                if matches!(place, Value::Unknown) {
-                    place = left;
-                }
-                let given = [place, right];
+                let place = to.clone().filter(|it| !matches!(it, Value::Unknown));
+                let given = [place.unwrap_or(left), right];
                 let function = self.choose(function, &given)?;
                 self.function(&function, given.into(), &ANY)?;
                 return Ok(Value::Unit);
@@ -868,7 +1041,10 @@ impl<'a> Machine<'a> {
         }
         let value = self.operate(name, left, right)?;
         if assigns {
-            self.assign(&it.left, value, at)?;
+            match to {
+                Some(Value::Place(to)) => to.write(settle(value, &to.read())),
+                _ => self.assign(&it.left, value, at)?,
+            }
             return Ok(Value::Unit);
         }
         Ok(value)
@@ -966,6 +1142,27 @@ pub fn is_place(expression: &Expr) -> bool {
         Expr::Paren(it) => is_place(&it.expr),
         Expr::Group(it) => is_place(&it.expr),
         _ => false,
+    }
+}
+
+/// Whether a place has something in it that can't be done twice.
+pub fn does_more(expression: &Expr) -> bool {
+    match expression {
+        Expr::Path(_) | Expr::Lit(_) => false,
+        Expr::Field(it) => does_more(&it.base),
+        Expr::Index(it) => does_more(&it.expr) || does_more(&it.index),
+        Expr::Unary(it) => does_more(&it.expr),
+        Expr::Paren(it) => does_more(&it.expr),
+        Expr::Group(it) => does_more(&it.expr),
+        Expr::Reference(it) => does_more(&it.expr),
+        Expr::Cast(it) => does_more(&it.expr),
+        Expr::Binary(it) => does_more(&it.left) || does_more(&it.right),
+        Expr::Range(it) => [&it.start, &it.end]
+            .into_iter()
+            .flatten()
+            .any(|it| does_more(it)),
+        Expr::Tuple(it) => it.elems.iter().any(does_more),
+        _ => true,
     }
 }
 

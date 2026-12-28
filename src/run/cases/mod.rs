@@ -44,6 +44,7 @@ cases!(
     operators,
     options,
     slices,
+    tasks,
     text,
     time,
     values,

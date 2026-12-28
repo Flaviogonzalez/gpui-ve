@@ -21,6 +21,7 @@ mod plain;
 mod tests;
 mod ty;
 mod value;
+mod wait;
 
 use std::{collections::BTreeMap, io, path::Path};
 
