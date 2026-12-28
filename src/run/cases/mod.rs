@@ -34,6 +34,7 @@ cases!(
     convert,
     drops,
     format,
+    hash,
     items,
     iterators,
     later,

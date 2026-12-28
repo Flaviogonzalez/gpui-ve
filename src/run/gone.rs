@@ -9,8 +9,9 @@ use std::rc::Rc;
 use syn::{Expr, Pat};
 
 use super::{
-    eval::{Exit, Machine, Result, bare},
+    eval::{Exit, Machine, Result, bare, member},
     generic::{Open, open_names},
+    index::path_of,
     value::{At, Value},
 };
 
@@ -76,7 +77,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Whether a place is the only one that has what was just read from it.
-    pub fn is_owner(&self, expression: &'a Expr, value: &Value<'a>, at: &At<'a>) -> bool {
+    pub fn is_owner(&mut self, expression: &'a Expr, value: &Value<'a>, at: &At<'a>) -> bool {
         // The place and who asks for it.
         self.index.counts
             && match (bare(expression), value) {
@@ -84,9 +85,28 @@ impl<'a> Machine<'a> {
                     let name = it.path.get_ident().map(ToString::to_string);
                     name.is_some_and(|name| at.is_own(&name))
                 }
+                (Expr::Field(it), Value::Counted(_)) => self.has_own(it, at),
                 (Expr::Path(_) | Expr::Field(_), value) => is_only(value, 2),
                 _ => false,
             }
+    }
+
+    /// Whether a field is written as an `Rc`, and not as a reference to one.
+    fn has_own(&mut self, it: &'a syn::ExprField, at: &At<'a>) -> bool {
+        let base = self.known(&it.base, at);
+        let name = member(&it.member);
+        let item = self.index.structure(&base.name);
+        let mut fields = item.into_iter().flat_map(|it| it.fields.iter().enumerate());
+        fields.any(|(index, field)| {
+            let is_it = match &field.ident {
+                Some(it) => *it == name,
+                None => index.to_string() == name,
+            };
+            let ty = path_of(&field.ty).and_then(|it| it.segments.last());
+            is_it
+                && matches!(field.ty, syn::Type::Path(_))
+                && ty.is_some_and(|it| it.ident == "Rc" || it.ident == "Arc")
+        })
     }
 
     pub fn empties(&mut self, expression: &'a Expr, at: &At<'a>) -> Result<'a, ()> {

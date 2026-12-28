@@ -384,6 +384,21 @@ pub fn lines() -> Vec<String> {
     }
     lines.push(format!("{} {:?} {}", pool.lent.get(), pool.free.borrow(), Rc::strong_count(&pool)));
 
+    struct Panel {
+        data: Rc<u8>,
+        more: Rc<u8>,
+    }
+    struct Seen<'a> {
+        data: &'a Rc<u8>,
+    }
+    let panel = Panel { data: Rc::new(1), more: Rc::new(2) };
+    let seen = Seen { data: &panel.data };
+    let looked = seen.data;
+    lines.push(format!("{} {}", Rc::strong_count(looked), Rc::strong_count(seen.data)));
+    let data = panel.data;
+    let more = vec![panel.more];
+    lines.push(format!("{} {} {:?}", Rc::strong_count(&data), Rc::strong_count(&more[0]), Rc::try_unwrap(data)));
+
     let root = grown();
     let kid = root.down.borrow()[0].clone();
     let up = kid.up.upgrade().map(|it| (it.name, Rc::strong_count(&it)));

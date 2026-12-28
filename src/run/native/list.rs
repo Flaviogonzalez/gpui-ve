@@ -167,8 +167,29 @@ impl<'a> Machine<'a> {
     }
 
     pub fn contains(&mut self, range: &Value<'a>, value: &Value<'a>) -> Result<'a, bool> {
-        let Value::Range(range) = range.open() else {
-            return Ok(false);
+        let range = match range.open() {
+            Value::Range(range) => range,
+            // `(Bound, Bound)`.
+            Value::Tuple(ends) if ends.len() == 2 => {
+                let bound = |end: &Value<'a>| match end.read() {
+                    Value::Variant(it) if it.ty.is("Bound") => Some((
+                        it.name == "Excluded",
+                        it.fields.first().map(|it| it.1.clone()),
+                    )),
+                    _ => None,
+                };
+                let (Some(start), Some(end)) = (bound(&ends[0]), bound(&ends[1])) else {
+                    return Ok(false);
+                };
+                if let (true, Some(start)) = &start
+                    && self.compare(start, value)? == Some(Ordering::Equal)
+                {
+                    return Ok(false);
+                }
+                let is_in = self.within(start.1.as_ref(), end.1.as_ref(), !end.0, value)?;
+                return Ok(is_in == Some(true));
+            }
+            _ => return Ok(false),
         };
         let (start, end) = (range.start.as_ref(), range.end.as_ref());
         Ok(self.within(start, end, range.is_closed, value)? == Some(true))
@@ -634,6 +655,10 @@ impl<'a> Machine<'a> {
             false => map.borrow().entries.len().checked_sub(1),
         };
         Ok(Some(match (name, given) {
+            ("hasher", []) => match &map.borrow().hasher {
+                Some(it) => it.clone(),
+                None => Value::structure(Ty::new("RandomState", Vec::new()), Vec::new()),
+            },
             ("get", [key]) => Value::option(at(self.find_key(map, key)?).map(|it| it.1)),
             ("get_key_value", [key]) => Value::option(at(self.find_key(map, key)?).map(pair)),
             ("get_mut", [key]) => {
@@ -751,6 +776,11 @@ impl<'a> Machine<'a> {
             return Ok(None);
         };
         let index = self.find_key(&map, &key)?;
+        // The one that was there stays, even if this one is not written the same.
+        let key = match index {
+            Some(index) => map.borrow().entries[index].0.clone(),
+            None => key,
+        };
         let place = Value::Place(Rc::new(Place::Entry(map.clone(), key.clone())));
         let new = match (name, given) {
             ("key", []) => return Ok(Some(key)),

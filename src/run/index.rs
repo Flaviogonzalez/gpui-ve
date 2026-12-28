@@ -244,7 +244,7 @@ impl<'a> Index<'a> {
         self.types.get(ty).is_some_and(|it| it.has.contains(of))
             || matches!(
                 of,
-                "Copy" | "PartialEq" | "PartialOrd" | "Ord" | "Default" | "Debug"
+                "Copy" | "PartialEq" | "PartialOrd" | "Ord" | "Default" | "Debug" | "Hash"
             ) && self.derives(ty, of)
     }
 

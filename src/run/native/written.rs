@@ -116,6 +116,17 @@ pub fn parsed_address<'a>(text: &str, ty: &str) -> Option<Value<'a>> {
     })
 }
 
+pub fn address_constant<'a>(of: Option<&str>, name: &str) -> Option<Value<'a>> {
+    Some(address(match (of?, name) {
+        ("Ipv4Addr", "LOCALHOST") => Ipv4Addr::LOCALHOST.into(),
+        ("Ipv4Addr", "UNSPECIFIED") => Ipv4Addr::UNSPECIFIED.into(),
+        ("Ipv4Addr", "BROADCAST") => Ipv4Addr::BROADCAST.into(),
+        ("Ipv6Addr", "LOCALHOST") => Ipv6Addr::LOCALHOST.into(),
+        ("Ipv6Addr", "UNSPECIFIED") => Ipv6Addr::UNSPECIFIED.into(),
+        _ => return None,
+    }))
+}
+
 pub fn address_function<'a>(of: &str, name: &str, given: &[Value<'a>]) -> Option<Value<'a>> {
     let parts: Option<Vec<_>> = given.iter().map(|it| it.whole()?.try_into().ok()).collect();
     match (of, name, &parts?[..]) {

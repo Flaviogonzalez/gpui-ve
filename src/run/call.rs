@@ -420,6 +420,14 @@ impl<'a> Machine<'a> {
             Target::Default(ty) => {
                 Value::Native(Rc::new([ty.name, vec!["default".into()]].concat()))
             }
+            // It has nothing, but its type is what it is for.
+            Target::Native(path) if path.last().is_some_and(|it| it == "PhantomData") => {
+                let last = it.path.segments.last();
+                let args = last.map(|it| self.given_types(&it.arguments, at));
+                let args = args.filter(|it| !it.is_empty());
+                let args = args.unwrap_or_else(|| want.held().args.clone());
+                Value::structure(Ty::new("PhantomData", args), Vec::new())
+            }
             Target::Native(path) => self.native_path(path),
         })
     }
@@ -649,7 +657,15 @@ impl<'a> Machine<'a> {
                 let arguments = self.arguments(&it.args, at, &[])?;
                 self.call(&function, arguments, want)
             }
-            Target::Native(path) => {
+            Target::Native(mut path) => {
+                // `Table::new()` is of what `Table` stands for.
+                let alias = self.alias(called, at);
+                if let (Some(name), Some(index)) = (
+                    alias.as_ref().and_then(Ty::foreign),
+                    path.len().checked_sub(2),
+                ) {
+                    path[index] = name.to_owned();
+                }
                 let last = path.last().map(String::as_str);
                 // Nobody else has it after this.
                 if let (Some("drop"), Some(Expr::Path(given))) = (last, it.args.first())
@@ -658,11 +674,6 @@ impl<'a> Machine<'a> {
                 {
                     *slot.borrow_mut() = Value::Unknown;
                     return Ok(Value::Unit);
-                }
-                if let (Some("default"), true) = (last, it.args.is_empty())
-                    && let Some(ty) = self.alias(called, at)
-                {
-                    return self.default_of(&ty);
                 }
                 if let Some("format") = last
                     && path.len() == 1
@@ -678,6 +689,7 @@ impl<'a> Machine<'a> {
                 // The type that is written before the last name: `Vec::<u8>::from`.
                 let of = match path.len() {
                     0 | 1 => ANY.clone(),
+                    _ if alias.is_some() => alias.unwrap_or_default(),
                     count => {
                         let segment = called.path.segments.iter().rev().nth(1);
                         let args = segment.map(|it| self.given_types(&it.arguments, at));
@@ -1079,6 +1091,7 @@ impl<'a> Machine<'a> {
                         | "borrow_mut" | "lock" | "into_inner",
                         _,
                     ) => base.arg(0).clone(),
+                    ("finish" | "hash_one", _) => Ty::new("u64", Vec::new()),
                     ("ok", _) => maybe(base.arg(0)),
                     ("err", _) => maybe(base.arg(1)),
                     (
@@ -1575,7 +1588,16 @@ impl<'a> Machine<'a> {
                 Some(name) => match native::cell_of(name) {
                     Some(cell) if inside.is_any() => Value::cell(cell, Value::Default),
                     Some(cell) => Value::cell(cell, self.default_of(&inside)?),
-                    None => native::default_of(name).unwrap_or(Value::Default),
+                    None => {
+                        let made = native::hash::default_of(ty);
+                        let made = made.or_else(|| native::default_of(name));
+                        if let Some(Value::Map(map)) = &made
+                            && !ty.arg(2).is_any()
+                        {
+                            map.borrow_mut().hasher = Some(self.default_of(ty.arg(2))?);
+                        }
+                        made.unwrap_or(Value::Default)
+                    }
                 },
                 None => Value::Default,
             });

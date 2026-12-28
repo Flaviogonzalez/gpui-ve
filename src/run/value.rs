@@ -6,6 +6,7 @@
 use std::{
     cell::{OnceCell, RefCell},
     collections::VecDeque,
+    hash::DefaultHasher,
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -60,6 +61,8 @@ pub enum Value<'a> {
     Weak(Weak<Value<'a>>),
     /// What can change even when it is not `mut`.
     Cell(Rc<Cell<'a>>),
+    /// A `DefaultHasher`, while all that it was given is known.
+    Hasher(Shared<Option<DefaultHasher>>),
     /// Where `Display` writes.
     Formatter(Shared<Formatter>),
     Element(Shared<Element>),
@@ -103,6 +106,8 @@ pub struct Map<'a> {
     pub entries: Vec<(Value<'a>, Value<'a>)>,
     /// Goes through its keys in their order. The others go in the one they were added.
     pub is_sorted: bool,
+    /// What makes its hashers, if the code says it.
+    pub hasher: Option<Value<'a>>,
 }
 
 pub struct Range<'a> {
@@ -813,6 +818,7 @@ impl<'a> Value<'a> {
                 Self::Map(shared(Map {
                     entries: entries.collect(),
                     is_sorted: map.is_sorted,
+                    hasher: map.hasher.clone(),
                 }))
             }
             Self::Tuple(values) => Self::tuple(values.iter().map(Self::copy)),

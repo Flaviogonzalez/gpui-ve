@@ -55,6 +55,9 @@ impl<'a> Machine<'a> {
         if let Some(value) = number::constant(before, last) {
             return value;
         }
+        if let Some(value) = written::address_constant(before, last) {
+            return value;
+        }
         match (before, last) {
             // By their own name, when someone uses all of them.
             (None, "Less" | "Equal" | "Greater") => made("Ordering", last, Vec::new()),
@@ -139,6 +142,10 @@ impl<'a> Machine<'a> {
             }
             // An array says that it is a `Vec`.
             (None, "vec", [Value::List(list)]) => Value::list(list.all()),
+            // The crate is not known here by its name.
+            (_, "type_name", []) if self.is_own(&generic.name) => {
+                Value::text(generic.name.join("::"))
+            }
             (_, "type_name", []) => match generic.foreign() {
                 Some(name) if number::widened(&Value::int(0), name).is_some() => Value::text(name),
                 Some(name @ ("bool" | "char" | "str")) => Value::text(name),
@@ -148,8 +155,12 @@ impl<'a> Machine<'a> {
             (None, "print", _) => Value::Unit,
             (_, "drop" | "forget" | "sleep" | "yield_now" | "spin_loop", _) => Value::Unit,
             (_, "black_box" | "identity", [value]) => value.clone(),
-            (None | Some("Option"), "Some", [value]) => Value::some(value.clone()),
-            (None | Some("Result"), "Ok", [value]) => Value::good(value.clone()),
+            (None | Some("Option"), "Some", [value]) => {
+                Value::some(self.typed(value.clone(), generic)?)
+            }
+            (None | Some("Result"), "Ok", [value]) => {
+                Value::good(self.typed(value.clone(), generic)?)
+            }
             (None | Some("Result"), "Err", [value]) => Value::error(value.clone()),
             (_, "Reverse" | "Wrapping", [value]) => {
                 made(last, last, vec![("0".into(), value.clone())])
@@ -179,6 +190,13 @@ impl<'a> Machine<'a> {
             }
             // Nothing takes any time in a picture.
             (Some("Instant" | "SystemTime"), "now", []) => Value::Duration(Duration::ZERO),
+            (Some(_), "with_hasher" | "with_capacity_and_hasher", [.., hasher]) => {
+                let made = self.default_of(&made_of)?;
+                if let Value::Map(map) = &made {
+                    map.borrow_mut().hasher = Some(hasher.clone());
+                }
+                made
+            }
             (Some(_), "default" | "new" | "with_capacity", _)
                 if given.is_empty() || last == "with_capacity" =>
             {
@@ -218,7 +236,11 @@ impl<'a> Machine<'a> {
                 value.clone()
             }
             (Some(ty), "new", [value]) if ty.starts_with("NonZero") => {
-                let value = value.clone();
+                let whole = number::not_zero(ty).or(Whole::of(of.arg(0).foreign().unwrap_or("")));
+                let value = match (value, whole) {
+                    (Value::Integer(it, _), Some(whole)) => Value::Integer(*it, whole),
+                    _ => value.clone(),
+                };
                 Value::option(Some(value).filter(|it| it.whole() != Some(0)))
             }
             (Some("Path" | "PathBuf"), "new" | "from", [value]) => {
