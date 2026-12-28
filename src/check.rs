@@ -54,6 +54,7 @@ impl Catalog {
             }
             if let Some(body) = &component.body {
                 check_node(self, component, body, None, &mut report);
+                check_states(component, body, false, false, &mut report);
             }
             if component.code.is_none() && component.body.is_none() {
                 report("it has neither code nor body, so it can't be used".into());
@@ -120,6 +121,7 @@ fn as_component(item: &[Property]) -> Component {
         properties: item.to_vec(),
         screen: None,
         at: None,
+        states: None,
         commands: Vec::new(),
         code: None,
         body: None,
@@ -486,6 +488,56 @@ fn check_content(
             if !is_slot {
                 report(format!("the body places `{name}`, which is not a slot"));
             }
+        }
+    }
+}
+
+/// What is of a state goes right in what changes with it, so the canvas knows what is missing.
+fn check_states(
+    owner: &Component,
+    node: &Node,
+    in_by_state: bool,
+    is_known: bool,
+    report: &mut dyn FnMut(String),
+) {
+    let is_state = |condition: &Condition| matches!(condition, Condition::State(_));
+    let count = node.conditions.iter().filter(|it| is_state(it)).count();
+    if owner.states.is_none() && (node.by_state || count > 0) {
+        report("the body changes with the state, and nothing says which ones there are".into());
+        return;
+    }
+    if count > 1 {
+        report("something is of two states at once, so it is never there".into());
+    }
+    if count > 0 && !in_by_state {
+        report("something is of a state, but what it is in doesn't change with it".into());
+    }
+    if node.by_state && node.element != "div" {
+        report(format!(
+            "`{}` changes with the state, and only a `div` can",
+            node.element
+        ));
+    }
+    if node.by_state && is_known {
+        report("something changes with the state, and it is in what already does".into());
+    }
+    if node
+        .style
+        .iter()
+        .flat_map(|rule| &rule.conditions)
+        .any(is_state)
+    {
+        report("a style depends on the state, and only an element can".into());
+    }
+    for content in node.slots.values().flatten() {
+        if let Content::Node(child) = content {
+            check_states(
+                owner,
+                child,
+                node.by_state,
+                is_known || node.by_state,
+                report,
+            );
         }
     }
 }

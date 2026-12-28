@@ -34,6 +34,25 @@ The canvas has no end. In it there are components: the view, which has a screen,
 
 What is around the screen is not part of the view. Each thing is a component of its own, with a name, and `at` says where it is, from the corner of the screen. Its text is light when it doesn't say its color, because the canvas is dark. A view can't use one of these components yet: dragging it into the screen puts there what it is made of, and it stops being apart.
 
+## States
+
+A view is not always the same: it can be loading, ready or failed. In Rust that is an `enum`, so the editor reads it from the user's code and draws a screen for each variant, in the order of the code. It never writes that file, so a new state is written in Rust first.
+
+```json
+"states": { "file": "src/profile.rs", "type": "Profile" }
+```
+
+The file and the type are chosen in the panel of the view. The file is looked for from the folder of the view, and then from each one that has it, so it can be written from the root of the project. Another name for a `Result` or an `Option`, such as `type Saved = Result<(), Error>`, has two states.
+
+All the screens are the same body, not copies of it. A `div` can be marked as changing by state, and then each thing in it is of one state. The rest is the same in all: changing it in one screen changes it in the others, which is why what is selected has an outline in each. What changes has a dashed violet one.
+
+- What is put in a marked `div` is only of the state of its screen. Out of it, it is in all of them.
+- Where a state has nothing yet, its name takes the space that another state has there. It can start from what another one has.
+- The file is read again every second. A new variant is a new screen. One that is not in the code any more keeps its screen, at the end, until its design is deleted. One that was renamed is a new one and one that is gone, and the new one can start from the other.
+- If the file can't be read, the panel says why, and only the states that have a design are drawn.
+
+The data of a variant is shown with its type, but a text can't use it yet. What is around the view has no states, and is drawn over the screens if it is where one of them goes.
+
 ## Creating
 
 | Key | Tool |

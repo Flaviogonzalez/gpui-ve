@@ -17,6 +17,7 @@ mod edit;
 mod layout;
 mod measure;
 mod read;
+mod states;
 
 pub use body::{Condition, Content, Input, Method, Node, StyleRule, StyleValue, Text, Theme};
 pub use check::Problem;
@@ -27,6 +28,7 @@ pub use edit::Destination;
 pub use layout::{Absolute, Align, Call, Cell, Direction, Flex, Grid, Justify, Layout, Place};
 pub use measure::{Duration, LENGTH_METHODS, Length, Unit, units_of};
 pub use read::{Skipped, read};
+pub use states::{StateType, States, Variant, state_types};
 
 use std::collections::BTreeMap;
 
@@ -63,6 +65,9 @@ pub struct Component {
     /// Where it is in the canvas of the editor, when it is not in the screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<Spot>,
+    /// The type of the user's code that says in which state it is. It is only for a view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub states: Option<States>,
     /// What a handler can ask the component to do, such as `open`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,

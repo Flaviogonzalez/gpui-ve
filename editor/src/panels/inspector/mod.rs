@@ -2,6 +2,7 @@
 
 mod layout;
 mod position;
+mod states;
 mod style;
 
 use gpui::{
@@ -38,6 +39,13 @@ pub(crate) fn inspector(editor: &Editor, cx: &Context<Editor>) -> impl IntoEleme
                 )
             };
             let mut sections: Vec<_> = first.into_iter().collect();
+            if is_view {
+                sections.push(states::source(document, editor, cx));
+            }
+            sections.extend(states::node(node, document, cx));
+            if is_view || node.by_state {
+                sections.extend(states::state(document, editor, cx));
+            }
             sections.extend(looks(node, is_view, editor, cx));
             (title, sections)
         }
@@ -110,8 +118,12 @@ fn of_text(content: Option<&Content>, editor: &Editor, cx: &Context<Editor>) -> 
 /// What can't be changed here yet, so that nothing the node says is hidden.
 fn read_only(node: &Node) -> Vec<Div> {
     let mut sections = Vec::new();
-    if !node.conditions.is_empty() {
-        let text = SharedString::from(conditions(&node.conditions));
+    // The state has its own section.
+    let others = node.conditions.iter();
+    let others = others.filter(|it| !matches!(it, Condition::State(_)));
+    let others: Vec<_> = others.cloned().collect();
+    if !others.is_empty() {
+        let text = SharedString::from(conditions(&others));
         sections.push(section("Only there").child(text));
     }
     if !node.properties.is_empty() {
@@ -169,6 +181,7 @@ fn conditions(conditions: &[Condition]) -> String {
     let texts = conditions.iter().map(|condition| match condition {
         Condition::Is(name, value) => format!("if {name} is {value}"),
         Condition::Has(name) => format!("if it has {name}"),
+        Condition::State(name) => format!("in the state {name}"),
         Condition::Hover => "on hover".into(),
         Condition::Active => "while pressed".into(),
         Condition::FocusVisible => "with the focus".into(),

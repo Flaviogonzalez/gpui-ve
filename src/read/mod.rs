@@ -116,6 +116,7 @@ fn describe(source: &Source, folder: &str) -> (Vec<Component>, Vec<Skipped>) {
                 properties: reader.properties,
                 screen: None,
                 at: None,
+                states: None,
                 commands: reader.commands.keys().cloned().collect(),
                 code: Some(Code {
                     imports: reader.imports.into_iter().collect(),

@@ -37,6 +37,10 @@ pub fn selected() -> Rgba {
 pub fn in_selected() -> Rgba {
     rgba(0x0099ff14)
 }
+/// What changes with the state of the view.
+pub fn by_state() -> Rgba {
+    rgb(0xa855f7)
+}
 /// What decides where the selected node goes.
 pub fn container() -> Rgba {
     rgb(0xf97316)

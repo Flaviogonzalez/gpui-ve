@@ -17,6 +17,10 @@ pub struct Node {
     /// It is only there when all of these hold.
     #[serde(default, rename = "if", skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<Condition>,
+    /// What is in it changes with the state of the view: each of its children is of one state, or
+    /// of all. Only for a `div`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_state: bool,
     /// The properties of the component. `div` has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, Input>,
@@ -71,6 +75,8 @@ pub enum Condition {
     Is(String, Value),
     /// The property has any value.
     Has(String),
+    /// The view is in this state, which is a variant of [`Component::states`](crate::Component::states).
+    State(String),
     Hover,
     Active,
     /// Focused with the keyboard.

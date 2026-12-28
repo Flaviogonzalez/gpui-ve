@@ -80,7 +80,7 @@ impl Drawn {
             _ if is_free && areas.at(self.from).is_none() => look.on_canvas(bounds.origin),
             // Where it can't be beside something it goes last.
             _ => {
-                let mut container = areas.at(self.from).unwrap_or(vec![0]);
+                let mut container = areas.at(self.from).map_or(vec![0], |area| area.path);
                 while document
                     .node(&container)
                     .is_some_and(|node| node.element != "div")

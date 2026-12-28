@@ -239,7 +239,10 @@ fn in_a_grid_it_takes_a_free_cell(cx: &mut TestAppContext) {
     );
     after(&view, cx);
     // It lands where the guide said.
-    let area = view.1.read_with(cx, |view, _| view.area(&[0, 0])).unwrap();
+    let area = view
+        .1
+        .read_with(cx, |view, cx| view.area(&[0, 0], cx))
+        .unwrap();
     assert_eq!(area.bounds.origin, point(px(200.), px(0.)));
 }
 
@@ -293,7 +296,7 @@ fn what_is_absolute_moves_freely_from_the_same_sides(cx: &mut TestAppContext) {
     let (view, cx) = open(&root, cx);
     let before = view
         .1
-        .read_with(cx, |view, _| view.area(&[0, 0]))
+        .read_with(cx, |view, cx| view.area(&[0, 0], cx))
         .unwrap()
         .bounds;
     hold((260., 30.), (240., 60.), cx);
@@ -305,7 +308,7 @@ fn what_is_absolute_moves_freely_from_the_same_sides(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let bounds = view
         .1
-        .read_with(cx, |view, _| view.area(&[0, 0]))
+        .read_with(cx, |view, cx| view.area(&[0, 0], cx))
         .unwrap()
         .bounds;
     assert_eq!(bounds.origin - before.origin, point(px(-20.), px(30.)));
@@ -403,7 +406,10 @@ fn a_node_goes_out_to_the_canvas_and_comes_back(cx: &mut TestAppContext) {
         assert_eq!(document.selected(), Some(&[1][..]));
     });
     cx.run_until_parked();
-    let area = view.1.read_with(cx, |view, _| view.area(&[1])).unwrap();
+    let area = view
+        .1
+        .read_with(cx, |view, cx| view.area(&[1], cx))
+        .unwrap();
     assert_eq!(area.bounds.origin, point(px(700.), px(100.)));
 
     // To another place of the canvas, and then before the other one.
@@ -488,12 +494,18 @@ fn the_sides_of_what_is_selected_change_its_size(cx: &mut TestAppContext) {
     assert_eq!(guide(&view, cx), None);
     drop_at((36., 31.), cx);
     cx.run_until_parked();
-    let area = view.1.read_with(cx, |view, _| view.area(&[0, 0])).unwrap();
+    let area = view
+        .1
+        .read_with(cx, |view, cx| view.area(&[0, 0], cx))
+        .unwrap();
     assert_eq!(area.bounds.size, size(px(35.), px(30.)));
     // Only the right one.
     hold((36., 10.), (46., 25.), cx);
     drop_at((46., 25.), cx);
     cx.run_until_parked();
-    let area = view.1.read_with(cx, |view, _| view.area(&[0, 0])).unwrap();
+    let area = view
+        .1
+        .read_with(cx, |view, cx| view.area(&[0, 0], cx))
+        .unwrap();
     assert_eq!(area.bounds.size, size(px(45.), px(30.)));
 }

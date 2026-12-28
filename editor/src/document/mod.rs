@@ -1,5 +1,7 @@
 //! What is being edited. It doesn't know how it is shown.
 
+mod states;
+
 use std::path::{Path as FilePath, PathBuf};
 use std::{fs, io};
 
@@ -8,6 +10,9 @@ use gpui_ve::{
 };
 
 use crate::property::Property;
+use states::{Code, settle};
+
+pub use states::ViewState;
 
 /// Which component of the file, and then the position in each of the containers of its body. The
 /// first component is the view, so its root is `[0]`. The canvas, where the components are, is the
@@ -21,6 +26,7 @@ pub struct Document {
     /// As it is in its file.
     saved: String,
     is_changed: bool,
+    code: Code,
     selected: Option<Path>,
     undo: Vec<Moment>,
     redo: Vec<Moment>,
@@ -44,20 +50,24 @@ impl Document {
     }
 
     fn of(catalog: Catalog) -> Self {
-        Self {
+        let mut document = Self {
             saved: written(&catalog),
             catalog,
             file: None,
             is_changed: false,
+            code: Code::default(),
             selected: None,
             undo: Vec::new(),
             redo: Vec::new(),
-        }
+        };
+        document.refresh();
+        document
     }
 
     /// The file where it is saved.
     pub fn with_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.file = Some(file.into());
+        self.refresh();
         self
     }
 
@@ -135,6 +145,7 @@ impl Document {
 
     pub fn select(&mut self, path: Option<Path>) {
         self.selected = path;
+        self.follow_selected();
     }
 
     /// From a root there is nowhere to go, so nothing is selected.
@@ -159,12 +170,15 @@ impl Document {
     /// Moves a node or a text and selects it. In the canvas, its place is from the corner of the
     /// view. Nothing changes when it can't go there.
     pub fn move_node(&mut self, from: &[usize], mut to: Destination) -> bool {
+        let state = self.state_name();
+        let is_reordered = from.split_last().is_some_and(|it| it.1 == to.container);
         self.change(|catalog| {
             let (&root, inner) = from.split_first()?;
             if to.container.first() == Some(&root) {
                 to.container.remove(0);
                 let moved = catalog.components.get_mut(root)?.move_node(inner, to)?;
-                return Some(Some([vec![root], moved].concat()));
+                let moved = [vec![root], moved].concat();
+                return settle(catalog, moved, state.as_deref(), is_reordered).map(Some);
             }
             if inner.is_empty() && to.container.is_empty() {
                 catalog.components.get_mut(root)?.at = Some(spot(&to)?);
@@ -175,7 +189,7 @@ impl Document {
             if inner.is_empty() && to.container.first().is_some_and(|other| *other > root) {
                 to.container[0] -= 1;
             }
-            put(catalog, content, to).map(Some)
+            put(catalog, content, to, state.as_deref()).map(Some)
         })
     }
 
@@ -201,13 +215,14 @@ impl Document {
                     }
                 }
             }
-            put(catalog, content, to).map(Some)
+            put(catalog, content, to, None).map(Some)
         })
     }
 
     /// Adds something new and selects it.
     pub fn insert(&mut self, content: Content, to: Destination) -> bool {
-        self.change(|catalog| put(catalog, content, to).map(Some))
+        let state = self.state_name();
+        self.change(|catalog| put(catalog, content, to, state.as_deref()).map(Some))
     }
 
     /// Takes out what is selected. The view can't be.
@@ -259,8 +274,19 @@ impl Document {
                 index: index + 1,
                 place,
             };
-            put(catalog, content, to).map(Some)
+            // It keeps its state, or that it is in all.
+            let root = to.container[0];
+            let to = Destination {
+                container: to.container[1..].to_vec(),
+                ..to
+            };
+            let copy = catalog.components.get_mut(root)?.insert(content, to)?;
+            Some(Some([vec![root], copy].concat()))
         })
+    }
+
+    fn state_name(&self) -> Option<String> {
+        self.state().map(|state| state.name.clone())
     }
 
     /// The change returns what is selected after it.
@@ -306,10 +332,13 @@ impl Document {
     /// Returns how it was.
     fn replace(&mut self, catalog: Catalog, selected: Option<Path>) -> Moment {
         self.is_changed = written(&catalog) != self.saved;
-        Moment {
+        let before = Moment {
             catalog: std::mem::replace(&mut self.catalog, catalog),
             selected: std::mem::replace(&mut self.selected, selected),
-        }
+        };
+        self.refresh();
+        self.follow_selected();
+        before
     }
 
     /// Writes it to its file. The old one is there until the new one is complete.
@@ -347,11 +376,16 @@ fn take(catalog: &mut Catalog, path: &[usize]) -> Option<Content> {
 }
 
 /// In a container, or in the canvas as a component of its own.
-fn put(catalog: &mut Catalog, content: Content, mut to: Destination) -> Option<Path> {
+fn put(
+    catalog: &mut Catalog,
+    content: Content,
+    mut to: Destination,
+    state: Option<&str>,
+) -> Option<Path> {
     if !to.container.is_empty() {
         let root = to.container.remove(0);
         let path = catalog.components.get_mut(root)?.insert(content, to)?;
-        return Some([vec![root], path].concat());
+        return settle(catalog, [vec![root], path].concat(), state, false);
     }
     let at = Some(spot(&to)?);
     let (name, mut body) = match content {
@@ -369,12 +403,14 @@ fn put(catalog: &mut Catalog, content: Content, mut to: Destination) -> Option<P
         }
     };
     body.place = None;
+    body.set_state(None);
     catalog.components.push(Component {
         name: free_name(catalog, name),
         description: String::new(),
         properties: Vec::new(),
         screen: None,
         at,
+        states: None,
         commands: Vec::new(),
         code: None,
         body: Some(body),

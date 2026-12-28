@@ -17,6 +17,6 @@ mod theme;
 mod ui;
 
 pub use canvas::{Area, Canvas, Guide, Look, Notes, Target, Tool, describe, notes};
-pub use document::{Document, Path};
+pub use document::{Document, Path, ViewState};
 pub use editor::Editor;
 pub use property::Property;

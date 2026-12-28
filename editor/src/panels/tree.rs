@@ -1,5 +1,6 @@
 //! The view and what is around it, with every node and text inside its container. A click selects
-//! it, also when it can't be reached in the canvas.
+//! it, also when it can't be reached in the canvas. What changes with the state of the view has a row
+//! for each one.
 
 use gpui::{
     Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -17,6 +18,7 @@ pub(crate) fn tree(document: &Document, entity: &Entity<Document>) -> impl IntoE
         document,
         entity,
         rows: Vec::new(),
+        states: 0,
     };
     for (root, component) in document.components().iter().enumerate() {
         if let Some(body) = &component.body {
@@ -44,6 +46,8 @@ struct Tree<'a> {
     document: &'a Document,
     entity: &'a Entity<Document>,
     rows: Vec<Div>,
+    /// How many states what is being added is in, because each one is a level more.
+    states: usize,
 }
 
 impl Tree<'_> {
@@ -84,8 +88,58 @@ impl Tree<'_> {
         }
         self.push(row, path.clone());
 
+        let of = |content: &Content| match content {
+            Content::Node(node) => node.state().map(str::to_owned),
+            _ => None,
+        };
+        self.children(node, &path, |content| of(content).is_none());
+        if !node.by_state {
+            return;
+        }
+        for screen in 0..self.document.states().len() {
+            let name = self.document.states()[screen].name.clone();
+            self.state(screen, &path, node.has_state(&name));
+            self.states += 1;
+            self.children(node, &path, |content| of(content).as_ref() == Some(&name));
+            self.states -= 1;
+        }
+    }
+
+    /// The name of a state. A click shows it, with what changes selected.
+    fn state(&mut self, screen: usize, path: &[usize], is_designed: bool) {
+        let state = &self.document.states()[screen];
+        let detail = match (state.is_gone, is_designed) {
+            (true, _) => "not in the code",
+            (_, false) => "not designed",
+            _ => "",
+        };
+        let name = state.name.clone();
+        let selector = format!("{name} layer");
+        let row = self
+            .row(&[path, &[usize::MAX]].concat())
+            .cursor_pointer()
+            .debug_selector(move || selector)
+            .text_color(theme::by_state())
+            .child(SharedString::from(name))
+            .child(div().text_color(theme::dim()).child(detail));
+        let (document, path) = (self.entity.clone(), path.to_vec());
+        self.rows
+            .push(row.on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                document.update(cx, |document, cx| {
+                    document.select(Some(path.clone()));
+                    document.show_screen(screen);
+                    cx.notify();
+                });
+            }));
+    }
+
+    /// Those in a node that pass.
+    fn children(&mut self, node: &Node, path: &[usize], passes: impl Fn(&Content) -> bool) {
         for (index, content) in node.children().iter().enumerate() {
-            let path = [&path[..], &[index]].concat();
+            if !passes(content) {
+                continue;
+            }
+            let path = [path, &[index]].concat();
             let text = match content {
                 Content::Node(child) => {
                     self.node(child, path);
@@ -133,7 +187,7 @@ impl Tree<'_> {
             .whitespace_nowrap()
             .overflow_hidden()
             .pr_2()
-            .pl(px(8. + 14. * (path.len() - 1) as f32));
+            .pl(px(8. + 14. * (path.len() - 1 + self.states) as f32));
         match self.document.selected() {
             Some(selected) if path == selected => row.bg(theme::selected()),
             Some(selected) if path.starts_with(selected) => row.bg(theme::in_selected()),

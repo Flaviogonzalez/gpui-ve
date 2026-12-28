@@ -3,6 +3,8 @@
 mod keys;
 mod saving;
 
+use std::time::Duration;
+
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, Styled, Window, div, px,
@@ -15,6 +17,9 @@ use crate::panels::{inspector, toolbar, tree};
 use crate::property::Property;
 use crate::theme;
 use keys::Writing;
+
+/// How often the code that has the states is read.
+const REFRESH: Duration = Duration::from_secs(1);
 
 pub struct Editor {
     document: Entity<Document>,
@@ -45,6 +50,23 @@ impl Editor {
             let text = document.selected_in();
             if let Some(text) = text.and_then(|(it, path)| Property::Text.read(it, path)) {
                 editor.write(Property::Text, text, cx);
+            }
+        })
+        .detach();
+        // The states of the view are in the user's code, which is changed with another program.
+        cx.spawn(async move |editor, cx| {
+            loop {
+                cx.background_executor().timer(REFRESH).await;
+                let refreshed = editor.update(cx, |editor: &mut Self, cx| {
+                    editor.document.update(cx, |document, cx| {
+                        if document.refresh() {
+                            cx.notify();
+                        }
+                    });
+                });
+                if refreshed.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -132,13 +154,13 @@ impl Editor {
     /// The width and the height of the selected node in the canvas.
     pub(crate) fn size(&self, cx: &App) -> Option<[f32; 2]> {
         let path = self.document.read(cx).selected()?;
-        self.canvas.read(cx).size(path)
+        self.canvas.read(cx).size(path, cx)
     }
 
     /// The absolute place that leaves the selected node where it is.
     pub(crate) fn absolute(&self, cx: &App) -> Option<Place> {
         let path = self.document.read(cx).selected()?;
-        self.canvas.read(cx).absolute(path)
+        self.canvas.read(cx).absolute(path, cx)
     }
 }
 

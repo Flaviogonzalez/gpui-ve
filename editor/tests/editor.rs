@@ -59,7 +59,7 @@ fn center(
     cx: &mut VisualTestContext,
 ) -> gpui::Point<gpui::Pixels> {
     let area = editor.read_with(cx, |editor, cx| {
-        editor.canvas().read(cx).area(&in_view(path))
+        editor.canvas().read(cx).area(&in_view(path), cx)
     });
     area.unwrap().bounds.center()
 }
@@ -172,7 +172,7 @@ fn a_field_changes_the_node_when_it_is_finished(cx: &mut TestAppContext) {
     press("Width field", cx);
     cx.simulate_keystrokes("2 5 0");
     let widths = |cx: &mut VisualTestContext| {
-        let area = editor.read_with(cx, |editor, cx| editor.canvas().read(cx).area(&[0, 1]));
+        let area = editor.read_with(cx, |editor, cx| editor.canvas().read(cx).area(&[0, 1], cx));
         f32::from(area.unwrap().bounds.size.width)
     };
     assert_eq!(widths(cx), 100.);
@@ -203,7 +203,7 @@ fn another_layout_places_the_children_at_once(cx: &mut TestAppContext) {
     let (editor, cx) = open(Document::new(component()), cx);
     let origin = |path: &[usize], cx: &mut VisualTestContext| {
         let area = editor.read_with(cx, |editor, cx| {
-            editor.canvas().read(cx).area(&in_view(path))
+            editor.canvas().read(cx).area(&in_view(path), cx)
         });
         let origin = area.unwrap().bounds.origin;
         (f32::from(origin.x), f32::from(origin.y))
@@ -265,7 +265,7 @@ fn a_template_changes_the_screen(cx: &mut TestAppContext) {
     assert_eq!(screen(cx), Some((390, 844)));
     // It is seen whole again, and the root takes all of it.
     let look = editor.read_with(cx, |editor, cx| editor.canvas().read(cx).look());
-    let area = editor.read_with(cx, |editor, cx| editor.canvas().read(cx).area(&[0]));
+    let area = editor.read_with(cx, |editor, cx| editor.canvas().read(cx).area(&[0], cx));
     let width = f32::from(area.unwrap().bounds.size.width);
     assert!((width - 390. * look.unwrap().zoom).abs() < 1.);
 

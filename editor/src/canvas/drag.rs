@@ -24,7 +24,7 @@ pub(super) struct Press {
 
 impl Press {
     pub fn new(at: Point<Pixels>, selected: Option<&[usize]>, areas: &Areas) -> Self {
-        let under = areas.at(at);
+        let under = areas.at(at).map(|area| area.path);
         // Inside what is selected, it is what moves. This way a container that is covered by its
         // children can be dragged.
         let selected = selected.filter(|path| {
@@ -111,6 +111,9 @@ impl Press {
         if !self.is_drag {
             document.select(self.under);
         } else if let (Some(from), Some(target)) = (self.grabbed, self.target) {
+            if let Some(screen) = target.screen {
+                document.show_screen(screen);
+            }
             let is_out = target.to.container.is_empty() && from.len() > 1;
             match areas.get(&from) {
                 Some(area) if is_out => {

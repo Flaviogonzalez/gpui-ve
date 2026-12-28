@@ -58,12 +58,12 @@ fn positions(view: Component, paths: &[&[usize]], cx: &mut TestAppContext) -> Ve
     let bounds = |path: &&[usize]| {
         cx.run_until_parked();
         let area = view
-            .read_with(cx, |view, _| view.area(&in_view(path)))
+            .read_with(cx, |view, cx| view.area(&in_view(path), cx))
             .unwrap();
         cx.simulate_click(area.bounds.center(), Modifiers::default());
         cx.run_until_parked();
         let after = view
-            .read_with(cx, |view, _| view.area(&in_view(path)))
+            .read_with(cx, |view, cx| view.area(&in_view(path), cx))
             .unwrap();
         assert_eq!(area, after);
         numbers(area.bounds)
@@ -268,7 +268,7 @@ fn bounds(canvas: &Entity<Canvas>, path: &[usize], cx: &mut VisualTestContext) -
     cx.run_until_parked();
     numbers(
         canvas
-            .read_with(cx, |canvas, _| canvas.area(&in_view(path)))
+            .read_with(cx, |canvas, cx| canvas.area(&in_view(path), cx))
             .unwrap()
             .bounds,
     )

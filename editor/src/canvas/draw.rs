@@ -2,12 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use gpui::{AnyElement, Axis, Div, IntoElement, ParentElement, SharedString, Styled, div, rgb};
+use gpui::{AnyElement, Axis, Div, IntoElement, ParentElement, SharedString, Styled, div, px, rgb};
 use gpui_ve::{Component, Condition, Content, Grid, Kind, Layout, Node, Place, StyleValue};
 use serde_json::Value;
 
 use super::track::Areas;
-use crate::style;
+use crate::{style, theme};
 
 /// What could not be drawn as it is described.
 pub type Notes = BTreeSet<String>;
@@ -17,6 +17,7 @@ pub type Notes = BTreeSet<String>;
 pub(super) fn draw(
     component: &Component,
     root: usize,
+    state: Option<&str>,
     areas: &Areas,
     zoom: f32,
     is_pressed: bool,
@@ -24,6 +25,8 @@ pub(super) fn draw(
 ) -> Option<AnyElement> {
     let mut drawing = Drawing {
         component,
+        state,
+        is_ghost: false,
         areas,
         zoom,
         is_pressed,
@@ -37,6 +40,9 @@ pub(super) fn draw(
 pub fn notes(component: &Component) -> Notes {
     let mut drawing = Drawing {
         component,
+        // All of them.
+        state: None,
+        is_ghost: false,
         areas: &Areas::default(),
         zoom: 1.,
         is_pressed: false,
@@ -51,6 +57,9 @@ pub fn notes(component: &Component) -> Notes {
 
 struct Drawing<'a> {
     component: &'a Component,
+    state: Option<&'a str>,
+    /// It takes its space, and it is not seen.
+    is_ghost: bool,
     areas: &'a Areas,
     zoom: f32,
     is_pressed: bool,
@@ -58,8 +67,8 @@ struct Drawing<'a> {
     notes: Notes,
 }
 
-impl Drawing<'_> {
-    fn node(&mut self, node: &Node, path: &[usize]) -> AnyElement {
+impl<'a> Drawing<'a> {
+    fn node(&mut self, node: &'a Node, path: &[usize]) -> AnyElement {
         let is_div = node.element == "div";
         let mut element = if is_div {
             div()
@@ -88,6 +97,9 @@ impl Drawing<'_> {
                 let path = [path, &[index]].concat();
                 element = element.children(self.content(content, &path));
             }
+            if let Some(state) = self.state.filter(|it| node.by_state && !node.has_state(it)) {
+                element = self.missing(element, node, state);
+            }
         }
         if let Some(Layout::Grid(grid)) = &node.layout
             && self.is_pressed
@@ -102,11 +114,14 @@ impl Drawing<'_> {
             element = element.opacity(0.4);
         }
         style::scale(element.style(), self.zoom);
+        if self.is_ghost {
+            return element.invisible().into_any_element();
+        }
         let border = element.style().border_widths.clone();
         self.areas.track(element, path, border).into_any_element()
     }
 
-    fn content(&mut self, content: &Content, path: &[usize]) -> Option<AnyElement> {
+    fn content(&mut self, content: &'a Content, path: &[usize]) -> Option<AnyElement> {
         let text = match content {
             Content::Node(node) if !self.holds(&node.conditions) => return None,
             Content::Node(node) => return Some(self.node(node, path)),
@@ -127,7 +142,48 @@ impl Drawing<'_> {
                 return Some(slot.into_any_element());
             }
         };
+        if self.is_ghost {
+            return Some(text.into_any_element());
+        }
         Some(self.areas.track_text(text, path).into_any_element())
+    }
+
+    /// What says that there is nothing for this state. It takes the space of what there is for
+    /// another one, so that the rest of the view is where it is going to be.
+    fn missing(&mut self, element: Div, node: &'a Node, state: &'a str) -> Div {
+        let box_ = div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .border_1()
+            .border_dashed()
+            .border_color(theme::by_state())
+            .text_color(theme::by_state())
+            .text_size(px(12.))
+            .child(SharedString::from(format!("{state} is not designed")));
+        let states = node.children().iter().filter_map(|child| match child {
+            Content::Node(child) => child.state(),
+            _ => None,
+        });
+        let Some(like) = states.into_iter().next() else {
+            let side = |side: f32| px(side * self.zoom);
+            let space = div().relative().flex_grow_1().min_w(side(160.));
+            return element.child(space.min_h(side(120.)).child(box_));
+        };
+        let was_ghost = std::mem::replace(&mut self.is_ghost, true);
+        let shown = self.state.replace(like);
+        let mut element = element;
+        for content in node.children() {
+            if matches!(content, Content::Node(child) if child.state() == Some(like)) {
+                element = element.children(self.content(content, &[]));
+            }
+        }
+        self.state = shown;
+        self.is_ghost = was_ghost;
+        element.child(box_)
     }
 
     fn style(&mut self, element: &mut Div, name: &str, value: Option<&StyleValue>) {
@@ -144,6 +200,7 @@ impl Drawing<'_> {
         conditions.iter().all(|condition| match condition {
             Condition::Is(name, value) => self.default(name) == Some(value),
             Condition::Has(name) => self.default(name).is_some(),
+            Condition::State(name) => self.state.is_none_or(|state| state == name),
             Condition::Hover | Condition::Active | Condition::FocusVisible => false,
         })
     }

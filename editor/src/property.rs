@@ -15,6 +15,8 @@ pub enum Property {
     Text,
     /// The name of a component.
     Name,
+    /// The file of the user's code that has the states of the view.
+    StatesFile,
     /// Where a component is in the canvas.
     X,
     Y,
@@ -96,7 +98,10 @@ impl Property {
 
     /// What is written in it is kept as it is.
     pub fn is_text(self) -> bool {
-        matches!(self, Self::Text | Self::Name | Self::FontFamily)
+        matches!(
+            self,
+            Self::Text | Self::Name | Self::FontFamily | Self::StatesFile
+        )
     }
 
     /// Nothing when what is in this path doesn't say it.
@@ -105,6 +110,7 @@ impl Property {
             Self::ScreenWidth => Some(screen::of(component).width.to_string()),
             Self::ScreenHeight => Some(screen::of(component).height.to_string()),
             Self::Name => Some(component.name.clone()),
+            Self::StatesFile => component.states.as_ref().map(|states| states.file.clone()),
             Self::X => Some(component.at.unwrap_or_default().x.to_string()),
             Self::Y => Some(component.at.unwrap_or_default().y.to_string()),
             Self::Text => match component.content(path)? {
@@ -136,6 +142,7 @@ impl Property {
             | Self::ScreenHeight
             | Self::Text
             | Self::Name
+            | Self::StatesFile
             | Self::X
             | Self::Y => None,
             Self::Top => place.top.map(length),
@@ -220,6 +227,15 @@ impl Property {
                 let is_name = letters.next().is_some_and(|c| c.is_ascii_alphabetic())
                     && letters.all(|c| c.is_ascii_alphanumeric() || c == '_');
                 is_name.then(|| component.name = text.to_owned())?;
+                return Some(());
+            }
+            Self::StatesFile => {
+                let file = text.trim().replace('\\', "/");
+                if file.is_empty() {
+                    component.states = None;
+                } else {
+                    component.states.get_or_insert_default().file = file;
+                }
                 return Some(());
             }
             Self::X | Self::Y => {

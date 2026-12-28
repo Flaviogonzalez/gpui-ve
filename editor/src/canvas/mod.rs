@@ -1,5 +1,7 @@
 //! Draws the document, and changes it with the mouse.
 //!
+//! The view has a screen for each of its states, and all of them are the same body.
+//!
 //! - `look` says from where the canvas is seen, and `chrome` is what is over it.
 //! - `draw` turns the body into elements of GPUI.
 //! - `track` knows where GPUI put each one.
@@ -25,9 +27,9 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollEvent, Styled, Window, black, canvas, div, px, size, white,
 };
-use gpui_ve::{Absolute, Component, Place, Screen};
+use gpui_ve::{Absolute, Component, Place, Screen, Spot};
 
-use crate::document::{Document, Path};
+use crate::document::{Document, Path, ViewState};
 use crate::style::REM;
 use crate::{screen, theme};
 use drag::Press;
@@ -49,11 +51,71 @@ pub struct Canvas {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Nothing until the size of the canvas is known. Then all of the screen is seen.
     look: Option<Look>,
-    screen: Screen,
+    /// All the screens of the view.
+    size: [f32; 2],
     gesture: Option<Gesture>,
     tool: Option<Tool>,
     /// The sides of the selected node that the pointer is over.
     over: Option<Sides>,
+}
+
+/// Between the screens of a view.
+const GAP: i32 = 80;
+
+/// Something that is drawn in the canvas: a component that is around the view, or the view in one
+/// of its states.
+struct Shown<'a> {
+    root: usize,
+    component: &'a Component,
+    /// Only the view has more than one.
+    screen: usize,
+    state: Option<&'a ViewState>,
+    at: Spot,
+    /// The one of its window, if it has one.
+    size: Option<Screen>,
+}
+
+/// In the order in which they are drawn.
+fn shown(document: &Document) -> Vec<Shown<'_>> {
+    let mut all = Vec::new();
+    for (root, component) in document.components().iter().enumerate() {
+        let size = screen::shown(root, component);
+        let first = Shown {
+            root,
+            component,
+            screen: 0,
+            state: None,
+            at: component.at.unwrap_or_default(),
+            size,
+        };
+        let states = if root == 0 { document.states() } else { &[] };
+        if states.is_empty() {
+            all.push(first);
+            continue;
+        }
+        let width = size.map_or(0, |size| i32::from(size.width));
+        all.extend(states.iter().enumerate().map(|(screen, state)| Shown {
+            screen,
+            state: Some(state),
+            at: Spot {
+                x: first.at.x + (width + GAP) * screen as i32,
+                ..first.at
+            },
+            ..first
+        }));
+    }
+    all
+}
+
+/// The size of all the screens of the view.
+fn size_of(document: &Document) -> [f32; 2] {
+    let screen = screen::of(document.component());
+    let count = document.states().len().max(1) as f32;
+    let width = f32::from(screen.width);
+    [
+        width * count + GAP as f32 * (count - 1.),
+        f32::from(screen.height),
+    ]
 }
 
 /// What the button of the mouse is doing while it is down.
@@ -73,16 +135,16 @@ impl EventEmitter<WriteText> for Canvas {}
 impl Canvas {
     pub fn new(document: Entity<Document>, cx: &mut Context<Self>) -> Self {
         cx.observe(&document, |canvas, document, cx| {
-            let screen = screen::of(document.read(cx).component());
-            if screen != canvas.screen {
-                canvas.screen = screen;
+            let size = size_of(document.read(cx));
+            if size != canvas.size {
+                canvas.size = size;
                 canvas.look = None;
             }
             cx.notify();
         })
         .detach();
         Self {
-            screen: screen::of(document.read(cx).component()),
+            size: size_of(document.read(cx)),
             document,
             areas: Areas::default(),
             bounds: Rc::default(),
@@ -93,9 +155,19 @@ impl Canvas {
         }
     }
 
-    /// A node, as it was last drawn.
-    pub fn area(&self, path: &[usize]) -> Option<Area> {
-        self.areas.get(path)
+    /// A node, as it was last drawn in the state that is being changed.
+    pub fn area(&self, path: &[usize], cx: &App) -> Option<Area> {
+        self.areas(cx).get(path)
+    }
+
+    /// The same in another of the screens of the view.
+    pub fn area_in(&self, screen: usize, path: &[usize]) -> Option<Area> {
+        self.areas.on(screen).get(path)
+    }
+
+    /// The ones of the state that is being changed.
+    fn areas(&self, cx: &App) -> Areas {
+        self.areas.on(self.document.read(cx).screen())
     }
 
     /// Where what is being dragged goes if it is dropped now.
@@ -112,9 +184,9 @@ impl Canvas {
         cx.notify();
     }
 
-    /// Sees all of the screen.
+    /// Sees all of the screens.
     pub(crate) fn fit(&mut self, cx: &mut Context<Self>) {
-        self.look = Some(Look::fit(self.screen, self.bounds.get().size));
+        self.look = Some(Look::fit(self.size, self.bounds.get().size));
         cx.notify();
     }
 
@@ -129,16 +201,16 @@ impl Canvas {
     }
 
     /// The size a node says when it is as big as it is now.
-    pub(crate) fn size(&self, path: &[usize]) -> Option<[f32; 2]> {
-        let size = self.area(path)?.bounds.size;
+    pub(crate) fn size(&self, path: &[usize], cx: &App) -> Option<[f32; 2]> {
+        let size = self.area(path, cx)?.bounds.size;
         let zoom = self.look?.zoom;
         Some([size.width, size.height].map(|side| f32::from(side) / zoom))
     }
 
     /// The absolute place that leaves a node where it is now.
-    pub(crate) fn absolute(&self, path: &[usize]) -> Option<Place> {
-        let area = self.area(path)?;
-        let container = self.area(path.split_last()?.1)?;
+    pub(crate) fn absolute(&self, path: &[usize], cx: &App) -> Option<Place> {
+        let area = self.area(path, cx)?;
+        let container = self.area(path.split_last()?.1, cx)?;
         let zoom = self.look?.zoom;
         let sides = target::sides(&Absolute::default(), area.bounds, &container, zoom);
         Some(Place::Absolute(sides))
@@ -172,17 +244,17 @@ impl Canvas {
     fn side_at(&self, at: Point<Pixels>, cx: &App) -> Option<(Path, Bounds<Pixels>, Sides)> {
         let document = self.document.read(cx);
         let path = document.selected().filter(|_| can_resize(document))?;
-        let bounds = self.area(path)?.bounds;
+        let bounds = self.area(path, cx)?.bounds;
         Some((path.to_vec(), bounds, Sides::at(bounds, at)?))
     }
 
     /// Whether what is dropped here stays in the canvas, because it is out of every screen.
     fn is_free(&self, at: Point<Pixels>, look: Look, cx: &App) -> bool {
-        let components = self.document.read(cx).components().iter().enumerate();
-        let mut screens = components.filter_map(|(root, component)| {
-            let screen = screen::shown(root, component)?;
+        let shown = shown(self.document.read(cx));
+        let mut screens = shown.iter().filter_map(|shown| {
+            let screen = shown.size?;
             let sides = [screen.width, screen.height].map(|side| px(f32::from(side) * look.zoom));
-            let corner = look.point(component.at.unwrap_or_default());
+            let corner = look.point(shown.at);
             Some(Bounds::new(
                 corner + self.bounds.get().origin,
                 size(sides[0], sides[1]),
@@ -198,8 +270,22 @@ impl Canvas {
         });
     }
 
+    fn show_screen(&mut self, screen: usize, cx: &mut Context<Self>) {
+        self.document.update(cx, |document, cx| {
+            document.show_screen(screen);
+            cx.notify();
+        });
+    }
+
     fn press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let at = event.position;
+        let side = self.side_at(at, cx).filter(|_| self.tool.is_none());
+        // What is changed from now on is the state of the screen that was pressed.
+        if side.is_none()
+            && let Some(screen) = self.areas.at(at).and_then(|area| area.screen)
+        {
+            self.show_screen(screen, cx);
+        }
         if event.click_count == 2
             && let Some(text) = self.areas.text_at(at)
         {
@@ -212,13 +298,13 @@ impl Canvas {
             cx.notify();
             return;
         }
-        if let Some((path, bounds, sides)) = self.side_at(at, cx) {
+        if let Some((path, bounds, sides)) = side {
             self.gesture = Some(Gesture::Resize(Resize::new(path, bounds, sides, at)));
             cx.notify();
             return;
         }
         let selected = self.document.read(cx).selected();
-        let press = Press::new(at, selected, &self.areas);
+        let press = Press::new(at, selected, &self.areas(cx));
         // It is not known yet if this is a click, so what is going to move stays selected.
         if let Some(selected) = press.selects_at_once() {
             self.select(selected, cx);
@@ -237,10 +323,11 @@ impl Canvas {
         };
         let is_free = self.is_free(to, look, cx);
         let in_window = self.in_window(look);
+        let areas = self.areas(cx);
         match &mut self.gesture {
             Some(Gesture::Press(press)) => {
                 let document = self.document.read(cx);
-                press.move_to(to, document, &self.areas, in_window, is_free);
+                press.move_to(to, document, &areas, in_window, is_free);
             }
             Some(Gesture::Draw(drawn)) => drawn.move_to(to),
             Some(Gesture::Resize(resize)) => resize.move_to(to),
@@ -263,7 +350,7 @@ impl Canvas {
         };
         let zoom = look.zoom;
         let in_window = self.in_window(look);
-        let areas = self.areas.clone();
+        let areas = self.areas(cx);
         match gesture {
             Gesture::Press(press) => self.document.update(cx, |document, cx| {
                 press.finish(document, &areas, zoom);
@@ -345,22 +432,17 @@ impl Canvas {
     }
 
     /// The view in its screen, or a component that is around it.
-    fn component(
-        &self,
-        root: usize,
-        component: &Component,
-        look: Look,
-    ) -> impl IntoElement + use<> {
+    fn component(&self, shown: &Shown, look: Look) -> impl IntoElement + use<> {
         let press = self.pressed();
         let dragged = press.and_then(Press::dragged);
         let zoom = look.zoom;
-        let corner = look.point(component.at.unwrap_or_default());
+        let corner = look.point(shown.at);
         let place = div()
             .absolute()
             .left(corner.x)
             .top(corner.y)
             .text_size(px(REM * zoom));
-        let place = match screen::shown(root, component) {
+        let place = match shown.size {
             // As the window of an app, which has nothing but the view.
             Some(screen) => place
                 .w(px(f32::from(screen.width) * zoom))
@@ -372,9 +454,10 @@ impl Canvas {
             None => place.text_color(theme::text()),
         };
         place.children(draw::draw(
-            component,
-            root,
-            &self.areas,
+            shown.component,
+            shown.root,
+            shown.state.map(|state| &state.name[..]),
+            &self.areas.on(shown.screen),
             zoom,
             press.is_some(),
             dragged,
@@ -394,8 +477,10 @@ impl Canvas {
             Some(Gesture::Resize(resize)) => Some(resize.guide()),
             _ => target.map(|target| target.guide),
         };
-        let marks = Marks::new(document, container, guide);
-        marks.over(self.areas.clone())
+        let screen = target.and_then(|target| target.screen);
+        let screen = screen.unwrap_or(document.screen());
+        let marks = Marks::new(document, container, screen, guide);
+        marks.over(self.areas(cx))
     }
 }
 
@@ -470,10 +555,10 @@ impl Render for Canvas {
             None => stage,
             Some(look) => {
                 let mut stage = stage;
-                for (root, component) in self.document.read(cx).components().iter().enumerate() {
+                for shown in shown(self.document.read(cx)) {
                     stage = stage
-                        .child(self.title(root, component, look, cx))
-                        .child(self.component(root, component, look));
+                        .child(self.title(&shown, look, cx))
+                        .child(self.component(&shown, look));
                 }
                 stage.child(self.marks(cx)).child(self.zoom_bar(look, cx))
             }

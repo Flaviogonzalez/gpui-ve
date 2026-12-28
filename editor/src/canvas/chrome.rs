@@ -5,10 +5,8 @@ use gpui::{
     div, px,
 };
 
-use gpui_ve::Component;
-
 use super::drag::Press;
-use super::{Canvas, Gesture, Look};
+use super::{Canvas, Gesture, Look, Shown};
 use crate::{screen, theme};
 
 impl Canvas {
@@ -16,19 +14,26 @@ impl Canvas {
     /// view can be dragged from here.
     pub(super) fn title(
         &self,
-        root: usize,
-        component: &Component,
+        shown: &Shown,
         look: Look,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let is_selected = self.document.read(cx).selected() == Some(&[root]);
-        let corner = look.point(component.at.unwrap_or_default());
-        let (name, size) = match screen::shown(root, component) {
-            Some(screen) => {
+        let (root, screen) = (shown.root, shown.screen);
+        let document = self.document.read(cx);
+        let is_active = root != 0 || document.screen() == screen;
+        let is_selected = is_active && document.selected() == Some(&[root]);
+        let corner = look.point(shown.at);
+        let component = shown.component;
+        let (name, size) = match (shown.size, shown.state) {
+            (_, Some(state)) => {
+                let gone = state.is_gone.then(|| "not in the code any more".to_owned());
+                (state.name.clone(), Some(gone.unwrap_or_default()))
+            }
+            (Some(screen), None) => {
                 let size = format!("{} × {}", screen.width, screen.height);
                 (screen::name(screen).to_owned(), Some(size))
             }
-            None => (component.name.clone(), None),
+            (None, None) => (component.name.clone(), None),
         };
         div()
             .absolute()
@@ -40,19 +45,25 @@ impl Canvas {
             .text_size(px(12.))
             .text_color(if is_selected {
                 theme::selected()
+            } else if shown.state.is_some() && is_active {
+                theme::text()
             } else {
                 theme::dim()
             })
             .cursor_pointer()
+            .debug_selector(|| format!("{name} title"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |canvas, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     canvas.select(Some(vec![root]), cx);
+                    if root == 0 {
+                        canvas.show_screen(screen, cx);
+                    }
                     canvas.gesture = Some(Gesture::Press(Press::on(vec![root], event.position)));
                 }),
             )
-            .child(name)
+            .child(name.clone())
             .children(size)
     }
 

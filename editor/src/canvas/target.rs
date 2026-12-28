@@ -14,6 +14,8 @@ const LINE: Pixels = px(3.);
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub to: Destination,
+    /// The one of the view where it goes. Nothing when it goes around it.
+    pub screen: Option<usize>,
     pub guide: Guide,
 }
 
@@ -60,7 +62,6 @@ pub(super) fn target(
     let own_place = document
         .node(dragged.path)
         .and_then(|node| node.place.as_ref());
-    let area = areas.get(dragged.path);
     let hit = areas.find(|area| {
         area.is_node
             && area.visible.contains(&pointer)
@@ -70,9 +71,15 @@ pub(super) fn target(
         let bounds = Bounds::new(pointer - dragged.grabbed, dragged.bounds.size);
         return dragged.is_free.then(|| Target {
             to: dragged.look.on_canvas(bounds.origin),
+            screen: None,
             guide: space(bounds),
         });
     };
+
+    // From here on, all is in the screen where the pointer is.
+    let screen = hit.screen;
+    let areas = &screen.map_or_else(|| areas.clone(), |screen| areas.on(screen));
+    let area = areas.get(dragged.path);
 
     if let Some(Place::Absolute(place)) = own_place {
         let container = if document.node(&hit.path)?.element == "div" {
@@ -96,12 +103,15 @@ pub(super) fn target(
                 ))),
                 container: container.path,
             },
+            screen,
             guide: space(bounds),
         });
     }
 
     // Over itself it is over its container, however near of a side.
-    let is_over_itself = area.is_some_and(|area| area.visible.contains(&pointer));
+    let is_over_itself = area
+        .as_ref()
+        .is_some_and(|area| area.visible.contains(&pointer));
     let container = if is_over_itself && dragged.path.len() > 1 {
         areas.get(dragged.path.split_last()?.1)?
     } else {
@@ -109,8 +119,9 @@ pub(super) fn target(
     };
     let layout = document.node(&container.path)?.layout.as_ref();
     let siblings = siblings(document, areas, &container, dragged.path);
+    // In the screen of another state it is not there, so there it can't stay as it is.
     let own = match dragged.path.split_last() {
-        Some((index, parent)) if parent == container.path => Some(*index),
+        Some((index, parent)) if parent == container.path && area.is_some() => Some(*index),
         _ => None,
     };
 
@@ -145,6 +156,7 @@ pub(super) fn target(
             index,
             place,
         },
+        screen,
         guide,
     })
 }

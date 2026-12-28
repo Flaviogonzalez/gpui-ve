@@ -5,7 +5,7 @@ use gpui::{
     SharedString, Styled, Window, canvas, div, fill, point, px, quad, size, transparent_black,
     white,
 };
-use gpui_ve::{Direction, Layout};
+use gpui_ve::{Content, Direction, Layout, Node};
 
 use super::target::Guide;
 use super::track::{Area, Areas};
@@ -31,13 +31,22 @@ pub fn describe(layout: Option<&Layout>) -> String {
 pub(super) struct Marks {
     selected: Option<(Path, SharedString)>,
     container: Option<(Path, SharedString)>,
+    /// The screen where the container is.
+    screen: usize,
+    /// What changes with the state of the view.
+    by_state: Vec<Path>,
     guide: Option<Guide>,
     /// The selected node can be made bigger from its sides.
     has_handles: bool,
 }
 
 impl Marks {
-    pub fn new(document: &Document, container: Option<&[usize]>, guide: Option<Guide>) -> Self {
+    pub fn new(
+        document: &Document,
+        container: Option<&[usize]>,
+        screen: usize,
+        guide: Option<Guide>,
+    ) -> Self {
         let selected = document.selected().map(|path| {
             let label = match document.node(path) {
                 // A component already has its name over it.
@@ -54,6 +63,12 @@ impl Marks {
         Self {
             selected,
             container,
+            screen,
+            by_state: if document.states().is_empty() {
+                Vec::new()
+            } else {
+                by_state(document)
+            },
             guide,
             has_handles: can_resize(document),
         }
@@ -64,13 +79,35 @@ impl Marks {
         let (guide, has_handles) = (self.guide, self.has_handles);
         canvas(
             move |bounds, window, cx| {
-                [(self.container, false), (self.selected, true)].map(|(marked, is_selected)| {
+                // What is in all the states changes in all of them.
+                let selected = self.selected.iter().filter(|(path, _)| path.len() > 1);
+                let also = selected.flat_map(|(path, _)| areas.all(path));
+                let also: Vec<_> = also.map(|area| area.bounds).collect();
+                let by_state = self.by_state.iter().flat_map(|path| areas.all(path));
+                let by_state: Vec<_> = by_state.map(|area| area.bounds).collect();
+                let of_container = areas.on(self.screen);
+                let marks = [
+                    (self.container, false, &of_container),
+                    (self.selected, true, &areas),
+                ];
+                let marks = marks.map(|(marked, is_selected, areas)| {
                     let (path, label) = marked?;
                     let area = areas.get(&path)?;
                     Some(Mark::new(&area, label, is_selected, bounds, window, cx))
-                })
+                });
+                (by_state, also, marks)
             },
-            move |_, marks, window, cx| {
+            move |_, (by_state, also, marks), window, cx| {
+                let mut outline = |bounds, color: Rgba, style| {
+                    let none = transparent_black();
+                    window.paint_quad(quad(bounds, px(0.), none, px(1.), color, style));
+                };
+                for bounds in by_state {
+                    outline(bounds, theme::by_state(), BorderStyle::Dashed);
+                }
+                for bounds in also {
+                    outline(bounds, theme::selected(), BorderStyle::Solid);
+                }
                 let selected = marks[1].as_ref().map(|mark| mark.bounds);
                 for mark in marks.into_iter().flatten() {
                     mark.paint(window, cx);
@@ -96,6 +133,25 @@ impl Marks {
         .left_0()
         .size_full()
     }
+}
+
+/// The paths of what changes with the state of the view.
+fn by_state(document: &Document) -> Vec<Path> {
+    fn look(node: &Node, path: Path, found: &mut Vec<Path>) {
+        for (index, child) in node.children().iter().enumerate() {
+            if let Content::Node(child) = child {
+                look(child, [&path[..], &[index]].concat(), found);
+            }
+        }
+        if node.by_state {
+            found.push(path);
+        }
+    }
+    let mut found = Vec::new();
+    if let Some(body) = &document.component().body {
+        look(body, vec![0], &mut found);
+    }
+    found
 }
 
 /// The size of the view is the one of its screen, and the one of a text is what it says.

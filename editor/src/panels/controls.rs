@@ -34,6 +34,10 @@ impl Choice {
         }
     }
 
+    pub fn is_on(&self) -> bool {
+        self.is_on
+    }
+
     fn listen(self, element: Div, cx: &Context<Editor>) -> Div {
         let change = self.change;
         let name = self.name.to_string();

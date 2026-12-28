@@ -16,6 +16,8 @@ use crate::document::Path;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Area {
     pub path: Path,
+    /// Which of the screens of the view it is in. Nothing when it is around it.
+    pub screen: Option<usize>,
     pub bounds: Bounds<Pixels>,
     /// The part that its containers don't hide.
     pub(super) visible: Bounds<Pixels>,
@@ -26,6 +28,7 @@ pub struct Area {
 /// A column or a row of a grid.
 struct Track {
     path: Path,
+    screen: Option<usize>,
     axis: Axis,
     bounds: Bounds<Pixels>,
 }
@@ -33,14 +36,43 @@ struct Track {
 /// The start and the end of a column or a row.
 pub(super) type Range = (Pixels, Pixels);
 
-/// The nodes of the last frame, each one before its children.
+/// The nodes of the last frame, each one before its children. The view is drawn once for each of its
+/// states, so a path is looked for in one of the screens.
 #[derive(Clone, Default)]
 pub(super) struct Areas {
     areas: Rc<RefCell<Vec<Area>>>,
     tracks: Rc<RefCell<Vec<Track>>>,
+    screen: usize,
 }
 
 impl Areas {
+    /// The same ones, looking in another screen.
+    pub fn on(&self, screen: usize) -> Self {
+        Self {
+            screen,
+            ..self.clone()
+        }
+    }
+
+    /// What is around the view is seen from all of its screens.
+    fn sees(&self, screen: Option<usize>) -> bool {
+        screen.is_none_or(|screen| screen == self.screen)
+    }
+
+    fn screen_of(&self, path: &[usize]) -> Option<usize> {
+        (path.first() == Some(&0)).then_some(self.screen)
+    }
+
+    /// The same node in each of the screens.
+    pub fn all(&self, path: &[usize]) -> Vec<Area> {
+        let areas = self.areas.borrow();
+        areas
+            .iter()
+            .filter(|area| area.path == path)
+            .cloned()
+            .collect()
+    }
+
     pub fn clear(&self) {
         self.areas.borrow_mut().clear();
         self.tracks.borrow_mut().clear();
@@ -53,20 +85,19 @@ impl Areas {
     }
 
     /// The node on top at this point.
-    pub fn at(&self, point: Point<Pixels>) -> Option<Path> {
-        let area = self.find(|area| area.is_node && area.visible.contains(&point));
-        area.map(|area| area.path)
+    pub fn at(&self, point: Point<Pixels>) -> Option<Area> {
+        self.find(|area| area.is_node && area.visible.contains(&point))
     }
 
     pub fn text_at(&self, point: Point<Pixels>) -> Option<Path> {
         let node = self.at(point)?;
         let text = self.find(|area| !area.is_node && area.visible.contains(&point))?;
         // One in a node that is covered is not seen.
-        text.path.starts_with(&node).then_some(text.path)
+        text.path.starts_with(&node.path).then_some(text.path)
     }
 
     pub fn get(&self, path: &[usize]) -> Option<Area> {
-        self.find(|area| area.path == path)
+        self.find(|area| area.path == path && self.sees(area.screen))
     }
 
     /// The columns and the rows of a grid. After the last row there is one more, which is the
@@ -76,7 +107,7 @@ impl Areas {
         let bounds = |axis| {
             let tracks = tracks
                 .iter()
-                .filter(move |t| t.path == path && t.axis == axis);
+                .filter(move |t| t.path == path && t.axis == axis && self.sees(t.screen));
             tracks.map(|track| track.bounds)
         };
         let columns = bounds(Axis::Horizontal).map(|b| (b.left(), b.right()));
@@ -94,9 +125,16 @@ impl Areas {
     /// Asks GPUI where a column or a row of a grid is. What is absolute doesn't take part in the
     /// layout, but it can be put in a cell, so an empty one says it without moving anything.
     pub fn probe(&self, path: &[usize], axis: Axis, number: i16) -> impl IntoElement + use<> {
-        let (tracks, path) = (self.tracks.clone(), path.to_vec());
+        let (tracks, screen, path) = (self.tracks.clone(), self.screen_of(path), path.to_vec());
         let probe = canvas(
-            move |bounds, _, _| tracks.borrow_mut().push(Track { path, axis, bounds }),
+            move |bounds, _, _| {
+                tracks.borrow_mut().push(Track {
+                    path,
+                    screen,
+                    axis,
+                    bounds,
+                })
+            },
             |_, _, _, _| {},
         );
         let probe = probe.absolute().inset_0();
@@ -115,6 +153,7 @@ impl Areas {
     ) -> Tracked<E> {
         let area = Area {
             path: path.to_vec(),
+            screen: self.screen_of(path),
             bounds: Bounds::default(),
             visible: Bounds::default(),
             border: Edges::default(),
@@ -127,6 +166,7 @@ impl Areas {
     pub fn track_text<E: Element>(&self, inner: E, path: &[usize]) -> Tracked<E> {
         let area = Area {
             path: path.to_vec(),
+            screen: self.screen_of(path),
             bounds: Bounds::default(),
             visible: Bounds::default(),
             border: Edges::default(),

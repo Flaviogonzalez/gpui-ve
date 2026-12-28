@@ -1,7 +1,7 @@
 //! From where the canvas is seen: it has no end, and it can be nearer or farther.
 
 use gpui::{Pixels, Point, Size, point, px};
-use gpui_ve::{Absolute, Destination, Length, Place, Screen, Spot};
+use gpui_ve::{Absolute, Destination, Length, Place, Spot};
 
 /// What is left around the screen when all of it is seen.
 const MARGIN: f32 = 48.;
@@ -16,9 +16,8 @@ pub struct Look {
 }
 
 impl Look {
-    /// All of the screen, in the middle, and never bigger than it is.
-    pub(super) fn fit(screen: Screen, canvas: Size<Pixels>) -> Self {
-        let (width, height) = (f32::from(screen.width), f32::from(screen.height));
+    /// All of the screens, in the middle, and never bigger than it is.
+    pub(super) fn fit([width, height]: [f32; 2], canvas: Size<Pixels>) -> Self {
         let (all_width, all_height) = (f32::from(canvas.width), f32::from(canvas.height));
         let zoom = ((all_width - 2. * MARGIN) / width).min((all_height - 2. * MARGIN) / height);
         let zoom = zoom.clamp(FARTHEST, 1.);
