@@ -355,7 +355,7 @@ impl<'a> Machine<'a> {
 
     fn address_of_place(&mut self, place: &Rc<Place<'a>>) -> i128 {
         match &**place {
-            Place::Slot(slot) => {
+            Place::Slot(slot) | Place::Guard(slot, _) => {
                 let inside = slot.borrow().clone();
                 match &inside {
                     Value::Place(_) => return self.address_of(&inside),

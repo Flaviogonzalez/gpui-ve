@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Duration};
 use crate::{
     Length,
     run::{
-        eval::{Exit, Machine, Result},
+        eval::{Machine, Result},
         ty::{ANY, ARRAY, Ty, Whole},
         value::{Hsla, Iter, Kind, Place, Value, Values, shared},
     },
@@ -109,6 +109,12 @@ impl<'a> Machine<'a> {
         if let Some(value) = self.any_function(of_name, last, &places, generic)? {
             return Ok(value);
         }
+        if let Some(value) = self.thread_function(last, &places)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.panic_function(last, &given, want)? {
+            return Ok(value);
+        }
         if let Some(value) = self.task_function(before, of_name, last, &places)? {
             return Ok(value);
         }
@@ -160,9 +166,12 @@ impl<'a> Machine<'a> {
             }
             // An array says that it is a `Vec`.
             (None, "vec", [Value::List(list)]) => Value::list(list.all()),
-            (_, "panic", _) => return Err(Exit::Stop("it panics".into())),
             (None, "print", _) => Value::Unit,
-            (_, "drop" | "forget" | "sleep" | "yield_now" | "spin_loop", _) => Value::Unit,
+            (_, "spin_loop", _) => {
+                self.glance()?;
+                Value::Unit
+            }
+            (_, "drop", _) => Value::Unit,
             (_, "black_box" | "identity", [value]) => value.clone(),
             (None | Some("Option"), "Some", [value]) => {
                 Value::some(self.typed(value.clone(), generic)?)
@@ -200,7 +209,7 @@ impl<'a> Machine<'a> {
                 number::duration(last, &given).unwrap_or(Value::Unknown)
             }
             // Nothing takes any time in a picture.
-            (Some("Instant" | "SystemTime"), "now", []) => Value::Duration(Duration::ZERO),
+            (Some("Instant" | "SystemTime"), "now", []) => Value::Duration(self.threads.clock),
             (Some(_), "with_hasher" | "with_capacity_and_hasher", [.., hasher]) => {
                 let made = self.default_of(&made_of)?;
                 if let Value::Map(map) = &made {
@@ -318,23 +327,6 @@ impl<'a> Machine<'a> {
             (Some("str"), "from_str", _) | (Some(_), "from_str", _) => {
                 let asked = Ty::new(super::TRY, vec![of.clone()]);
                 self.method(given.remove(0), "parse", Vec::new(), of, &asked)?
-            }
-            (Some("thread"), "spawn", [function]) => {
-                // One after the other: what they give is the same, if it doesn't depend on who
-                // goes first.
-                let value = self.call(function, Vec::new(), &ANY)?;
-                Value::cell("JoinHandle", value)
-            }
-            (Some("thread"), "scope", [function]) => {
-                let scope = Value::structure(Ty::new("Scope", Vec::new()), Vec::new());
-                self.call(function, vec![scope], want)?
-            }
-            (Some("mpsc"), "channel" | "sync_channel", _) => {
-                let queue = Value::list([]);
-                Value::tuple(["Sender", "Receiver"].map(|name| {
-                    let fields = vec![("0".to_owned(), queue.clone())];
-                    Value::structure(Ty::new(name, Vec::new()), fields)
-                }))
             }
             (Some("fs" | "env" | "process" | "File" | "TcpStream" | "Command"), ..) => {
                 self.note("what the machine has is not looked at");

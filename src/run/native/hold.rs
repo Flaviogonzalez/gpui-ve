@@ -3,14 +3,14 @@
 use std::rc::Rc;
 
 use crate::run::{
-    eval::{Exit, Machine, Result, settle},
+    eval::{Machine, Result, settle},
     ty::{ANY, Ty},
-    value::{Cell, Place, Value, shared},
+    value::{Cell, Lock, Place, Value, shared},
 };
 
 /// The types that are known as a [`Cell`].
 pub fn cell_of(name: &str) -> Option<&'static str> {
-    const CELLS: [&str; 25] = [
+    const CELLS: [&str; 21] = [
         "Cell",
         "RefCell",
         "UnsafeCell",
@@ -32,12 +32,13 @@ pub fn cell_of(name: &str) -> Option<&'static str> {
         "AtomicI64",
         "AtomicIsize",
         "AtomicPtr",
-        "LocalKey",
-        "JoinHandle",
-        "Channel",
-        "Condvar",
     ];
     CELLS.into_iter().find(|it| *it == name)
+}
+
+/// The types whose `new` takes what they have inside.
+pub fn is_around(name: &str) -> bool {
+    matches!(name, "Rc" | "Arc") || cell_of(name).is_some_and(|it| !it.starts_with("Lazy"))
 }
 
 /// The type of the number of an atomic, such as `u32`.
@@ -68,7 +69,7 @@ impl<'a> Machine<'a> {
             Some("Option" | "Result" | super::TRY) => want.arg(0),
             _ => &ANY,
         };
-        let failed = || Exit::Stop("it needs something that is not there".into());
+        let said = given.first().map(super::text_of).unwrap_or_default();
         Ok(Some(match (name, given, value) {
             ("is_some" | "is_ok", [], value) => Value::Bool(value.is_some()),
             ("is_none" | "is_err", [], value) => Value::Bool(value.is_none()),
@@ -86,7 +87,13 @@ impl<'a> Machine<'a> {
             ("err", [], None) if is_result => Value::option(error),
             ("err", [], _) => nothing(),
             ("unwrap_err" | "expect_err", _, None) => error.unwrap_or(Value::Unknown),
-            ("unwrap_err" | "expect_err", _, Some(_)) => return Err(failed()),
+            ("unwrap_err" | "expect_err", _, Some(value)) => {
+                let what = match name {
+                    "expect_err" => said,
+                    _ => "called `Result::unwrap_err()` on an `Ok` value".into(),
+                };
+                return self.fails(what, Some(&value)).map(Some);
+            }
             ("is_err_and", [by], None) => self.call(by, Vec::from_iter(error), &ANY)?,
             ("is_err_and", _, Some(_)) => Value::Bool(false),
             ("inspect_err", [by], None) => {
@@ -142,7 +149,14 @@ impl<'a> Machine<'a> {
                 true => Value::Default,
                 false => self.default_of(want)?,
             },
-            ("unwrap" | "expect", _, None) => return Err(failed()),
+            ("unwrap" | "expect", _, None) => {
+                let what = match (name, is_result) {
+                    ("expect", _) => said,
+                    (_, true) => "called `Result::unwrap()` on an `Err` value".into(),
+                    (_, false) => "called `Option::unwrap()` on a `None` value".into(),
+                };
+                return self.fails(what, error.as_ref()).map(Some);
+            }
             ("map_or", [other, by], Some(value)) => {
                 let value = self.call(by, vec![value], want)?;
                 settle(value, other)
@@ -168,6 +182,15 @@ impl<'a> Machine<'a> {
             ("iter" | "into_iter" | "iter_mut" | "as_slice", [], value) => Value::items(value),
             _ => return Ok(None),
         }))
+    }
+
+    fn fails(&mut self, what: String, with: Option<&Value<'a>>) -> Result<'a> {
+        let Some(with) = with else {
+            return self.panics(Value::text(what));
+        };
+        let shown = self.shown(with, &super::format::debug())?;
+        let shown = shown.unwrap_or_else(|| "?".into());
+        self.panics(Value::text(format!("{what}: {shown}")))
     }
 
     /// What changes an `Option` where it is, or gives the place of what it has.
@@ -253,16 +276,39 @@ impl<'a> Machine<'a> {
         want: &Ty,
     ) -> Result<'a, Option<Value<'a>>> {
         let now = self.made(cell)?;
+        // A lazy one has nothing of its own.
+        if cell.ty.starts_with("Lazy") {
+            return Ok(None);
+        }
         let place = || Value::Place(Rc::new(Place::Slot(cell.value.clone())));
         let is_lock = matches!(cell.ty, "Mutex" | "RwLock");
         let is_once = matches!(cell.ty, "OnceCell" | "OnceLock");
         let is_atomic = cell.ty.starts_with("Atomic");
+        // Who has it only matters if someone else can want it.
+        if is_lock && self.index.counts {
+            let given = match name {
+                "lock" | "write" => Some(self.lock(cell, true, false)?),
+                "read" => Some(self.lock(cell, false, false)?),
+                "try_lock" | "try_write" => Some(self.lock(cell, true, true)?),
+                "try_read" => Some(self.lock(cell, false, true)?),
+                "is_poisoned" => Some(Value::Bool(cell.lock.is_poisoned.get())),
+                "clear_poison" => {
+                    cell.lock.is_poisoned.set(false);
+                    Some(Value::Unit)
+                }
+                _ => None,
+            };
+            if given.is_some() {
+                return Ok(given);
+            }
+        }
         let guard = |value: Value<'a>| if is_lock { Value::good(value) } else { value };
         let put = |value: Value<'a>| {
             let value = settle(value, &now);
             *cell.value.borrow_mut() = value;
         };
         if is_atomic {
+            self.glance()?;
             let operation = match name {
                 "fetch_add" => "wrapping_add",
                 "fetch_sub" => "wrapping_sub",
@@ -303,7 +349,7 @@ impl<'a> Machine<'a> {
                         _ => Value::error(now),
                     }
                 }
-                ("fetch_update", [_, _, by]) => {
+                ("fetch_update" | "try_update", [_, _, by]) => {
                     match self.call(by, vec![now.clone()], &ANY)?.read() {
                         Value::Option(Some(value)) => {
                             put((*value).clone());
@@ -373,50 +419,15 @@ impl<'a> Machine<'a> {
                 }
                 Value::Unit
             }
-            // The ones of a `thread_local!`, whose value is another cell.
-            ("with", [by]) => self.call(by, vec![now], want)?,
+            // The ones of a `thread_local!`, which is the cell itself.
+            ("with", [by]) => self.call(by, vec![Value::Cell(cell.clone())], want)?,
             ("with_borrow" | "with_borrow_mut", [by]) => {
-                let inside = match (&now, name) {
-                    (Value::Cell(it), "with_borrow_mut") => {
-                        Value::Place(Rc::new(Place::Slot(it.value.clone())))
-                    }
-                    (Value::Cell(it), _) => it.value.borrow().clone(),
+                let inside = match name {
+                    "with_borrow_mut" => place(),
                     _ => now,
                 };
                 self.call(by, vec![inside], want)?
             }
-            ("join", []) if cell.ty == "JoinHandle" => Value::good(now),
-            ("is_finished", []) if cell.ty == "JoinHandle" => Value::Bool(true),
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The two ends of a channel are the same queue.
-    pub fn channel_method(
-        &mut self,
-        queue: &Value<'a>,
-        name: &str,
-        given: &[Value<'a>],
-    ) -> Result<'a, Option<Value<'a>>> {
-        let Value::List(queue) = queue else {
-            return Ok(None);
-        };
-        let first = || (!queue.is_empty()).then(|| queue.change(|all| all.remove(0)));
-        Ok(Some(match (name, given) {
-            ("send" | "try_send", [value]) => {
-                queue.change(|all| all.push(value.clone()));
-                Value::good(Value::Unit)
-            }
-            // Who sends has already ended, because everything goes one after the other.
-            ("recv" | "try_recv" | "recv_timeout", _) => match first() {
-                Some(value) => Value::good(value),
-                None => Value::error(super::format::fault(
-                    "RecvError",
-                    "",
-                    "receiving on a closed channel",
-                )),
-            },
-            ("iter" | "try_iter" | "into_iter", []) => Value::items(queue.change(std::mem::take)),
             _ => return Ok(None),
         }))
     }
@@ -428,5 +439,6 @@ pub fn lazy<'a>(ty: &'static str, make: Value<'a>) -> Value<'a> {
         ty,
         value: shared(Value::Unknown),
         make: std::cell::RefCell::new(Some(make)),
+        lock: Lock::default(),
     }))
 }

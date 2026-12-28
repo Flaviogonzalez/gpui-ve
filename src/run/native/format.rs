@@ -673,6 +673,14 @@ fn fault_debug(value: &Value) -> Option<String> {
     })
 }
 
+/// `{:?}`.
+pub fn debug() -> Spec {
+    Spec {
+        how: "?".into(),
+        ..Spec::default()
+    }
+}
+
 /// Which trait writes what is asked as `{:x}`.
 fn trait_of(how: &str) -> &'static str {
     match how {

@@ -12,7 +12,7 @@ use super::{
     eval::{Exit, Machine, Result, bare, member},
     generic::{Open, open_names},
     index::path_of,
-    value::{At, Value},
+    value::{At, Place, Value},
 };
 
 impl<'a> Machine<'a> {
@@ -40,10 +40,10 @@ impl<'a> Machine<'a> {
         for value in gone {
             let function = self.own_function(&value, "drop");
             if let Some(function) = function
-                && let Err(Exit::Stop(reason)) =
+                && let Err(exit @ (Exit::Stop(_) | Exit::Panic(_))) =
                     self.function(&function, vec![value.clone()], &super::ty::ANY)
             {
-                return Err(Exit::Stop(reason));
+                return Err(exit);
             }
             // One of these writes what it still keeps.
             if let Value::Struct(it) = &value
@@ -60,6 +60,9 @@ impl<'a> Machine<'a> {
 
     /// The end of some names, the last one first, whatever the code gave there.
     pub fn leave<T>(&mut self, at: &At<'a>, given: Result<'a, T>) -> Result<'a, T> {
+        if matches!(given, Err(Exit::Panic(_))) {
+            self.threads.is_panicking.set(true);
+        }
         if self.index.counts && !matches!(given, Err(Exit::Stop(_) | Exit::Wait)) {
             self.sweep()?;
             while let Some(value) = at.leave() {
@@ -123,6 +126,10 @@ impl<'a> Machine<'a> {
                 if let Some(slot) = slot {
                     *slot.borrow_mut() = Value::Unknown;
                 }
+            }
+            // What the field has, even when it is a place: a lock keeps what is in it.
+            Expr::Field(it) if let Value::Struct(base) = self.place(&it.base, at)?.open() => {
+                base.put(&member(&it.member), Value::Unknown);
             }
             expression => {
                 if let Value::Place(place) = self.place(expression, at)? {
@@ -215,6 +222,7 @@ pub fn is_only(value: &Value, count: usize) -> bool {
                     .iter()
                     .any(|it| is_only(&it.1, 1) || is_only(&it.0, 1))
         }
+        Value::Place(it) if matches!(**it, Place::Guard(..)) => Rc::strong_count(it) <= count,
         Value::Cell(it) => Rc::strong_count(it) <= count && is_only(&it.value.borrow(), 1),
         // One that only took what is `Copy` is `Copy` too.
         Value::Closure(it) => {

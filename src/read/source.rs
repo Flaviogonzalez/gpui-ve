@@ -17,11 +17,15 @@ use syn::{
 use super::macros::Macros;
 
 /// What `run/std/mod.rs` says.
-const STD: [(&str, &str); 4] = [
+const STD: [(&str, &str); 8] = [
     ("ffi", include_str!("../run/std/ffi.rs")),
     ("net", include_str!("../run/std/net.rs")),
     ("num", include_str!("../run/std/num.rs")),
+    ("panic", include_str!("../run/std/panic.rs")),
     ("str", include_str!("../run/std/str.rs")),
+    ("sync", include_str!("../run/std/sync.rs")),
+    ("sync::mpsc", include_str!("../run/std/mpsc.rs")),
+    ("thread", include_str!("../run/std/thread.rs")),
 ];
 
 /// The path of a name, with its module: `components::button::Button`.
@@ -138,7 +142,8 @@ impl Source {
         let mut own = Self::default();
         for (name, code) in STD {
             let parsed = syn::parse_file(code).expect("it is Rust");
-            own.add(vec!["std".to_owned(), name.to_owned()], parsed.items);
+            let path = std::iter::once("std").chain(name.split("::"));
+            own.add(path.map(str::to_owned).collect(), parsed.items);
         }
         own.expand();
         own.modules.remove(&Vec::new());

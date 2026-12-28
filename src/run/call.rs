@@ -385,7 +385,12 @@ impl<'a> Machine<'a> {
     /// What a constant is worth. It is only looked at once, as the ones that are `static` can
     /// change.
     pub fn constant_slot(&mut self, it: Constant<'a>) -> Result<'a, Shared<Value<'a>>> {
-        let key = (std::ptr::from_ref(it.value), it.this.clone());
+        // The ones of a `thread_local!` say it (`plain::statics`).
+        let thread = match it.value {
+            Expr::Paren(it) if !it.attrs.is_empty() => self.threads.now() + 1,
+            _ => 0,
+        };
+        let key = (std::ptr::from_ref(it.value), it.this.clone(), thread);
         if let Some(slot) = self.constants.get(&key) {
             return Ok(slot.clone());
         }
@@ -725,7 +730,10 @@ impl<'a> Machine<'a> {
                 let inside = match last {
                     Some("Some" | "Ok") => want.arg(0).clone(),
                     Some("Err") => want.arg(1).clone(),
-                    Some("new") => want.held().clone(),
+                    Some("new") => match want.held() {
+                        ty if ty.foreign().is_some_and(native::is_around) => ty.arg(0).clone(),
+                        ty => ty.clone(),
+                    },
                     // `vec![…]`.
                     Some("vec") if path.len() == 1 => Ty::new(
                         ARRAY,
@@ -1040,7 +1048,7 @@ impl<'a> Machine<'a> {
         // What it had is not there, but its type can be known.
         let known;
         let want = match name.as_str() {
-            "unwrap_or_default" if want.is_any() => {
+            "unwrap_or_default" | "unwrap_or" | "unwrap_or_else" if want.is_any() => {
                 known = self.known(&it.receiver, at).arg(0).clone();
                 &known
             }
@@ -1139,6 +1147,15 @@ impl<'a> Machine<'a> {
                 }
             }
             Expr::Struct(it) => self.path_type(&it.path, at),
+            // What it gives, for who calls it.
+            Expr::Closure(it) => match &it.output {
+                ReturnType::Type(_, ty) => self.ty(ty, at),
+                ReturnType::Default => self.known(&it.body, at),
+            },
+            Expr::Block(it) => match it.block.stmts.last() {
+                Some(syn::Stmt::Expr(it, None)) => self.known(it, at),
+                _ => ANY.clone(),
+            },
             Expr::Call(it) => match bare(&it.func) {
                 Expr::Path(called) => {
                     let path = self.whole_path(called, at);
@@ -1154,6 +1171,14 @@ impl<'a> Machine<'a> {
                                 Ty::new("Vec", given.unwrap_or_default().args)
                             }
                             [name] if name == "format" => Ty::new("String", Vec::new()),
+                            [.., name] if name == "catch_unwind" => {
+                                let given = it.args.first().map(|it| self.known(it, at));
+                                Ty::new("Result", vec![given.unwrap_or_default()])
+                            }
+                            [.., name] if name == "AssertUnwindSafe" => {
+                                let given = it.args.first().map(|it| self.known(it, at));
+                                given.unwrap_or_default()
+                            }
                             [.., of, _] if of == "String" => Ty::new("String", Vec::new()),
                             _ => ANY.clone(),
                         },
@@ -1744,6 +1769,10 @@ impl<'a> Machine<'a> {
                 Some("Box" | "Reverse") => self.default_of(&inside)?,
                 Some("Rc" | "Arc") => Value::Counted(Rc::new(self.default_of(&inside)?)),
                 Some(name) => match native::cell_of(name) {
+                    Some(cell) if let Some(number) = native::atomic(cell) => {
+                        let number = Ty::new(&number, Vec::new());
+                        Value::cell(cell, self.default_of(&number)?)
+                    }
                     Some(cell) if inside.is_any() => Value::cell(cell, Value::Default),
                     Some(cell) => Value::cell(cell, self.default_of(&inside)?),
                     None => {

@@ -184,17 +184,47 @@ impl<'a> Plain<'a> {
                 let holds = holds(&syn::parse2(tokens).ok()?);
                 Some(parse_quote! { #holds })
             }
-            "panic" | "unreachable" | "todo" | "unimplemented" => Some(parse_quote! { panic() }),
+            "panic" | "unreachable" | "todo" | "unimplemented" => {
+                let start = match name.as_str() {
+                    "panic" => "",
+                    "unreachable" => "internal error: entered unreachable code",
+                    "todo" => "not yet implemented",
+                    _ => "not implemented",
+                };
+                let said = said(tokens, start)?;
+                Some(parse_quote! { panic(#said) })
+            }
             "assert" | "debug_assert" => {
-                let holds = arguments(tokens)?.into_iter().next()?;
-                Some(parse_quote! { if !(#holds) { panic() } })
+                let mut all = arguments(tokens)?.into_iter();
+                let holds = all.next()?;
+                let rest: Vec<_> = all.collect();
+                let said = match rest.is_empty() {
+                    true => {
+                        let text = format!("assertion failed: {}", written(&holds));
+                        parse_quote! { #text }
+                    }
+                    false => said(quote::quote! { #(#rest),* }, "")?,
+                };
+                Some(parse_quote! { if !(#holds) { panic(#said) } })
             }
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
                 let mut both = arguments(tokens)?.into_iter();
                 let (one, other) = (both.next()?, both.next()?);
-                Some(match name.ends_with("eq") {
-                    true => parse_quote! { if !(#one == #other) { panic() } },
-                    false => parse_quote! { if #one == #other { panic() } },
+                let rest: Vec<_> = both.collect();
+                let is_equal = name.ends_with("eq");
+                let sign = if is_equal { "==" } else { "!=" };
+                let start = format!("assertion `left {sign} right` failed");
+                let said: Expr = match rest.is_empty() {
+                    true => parse_quote! { #start },
+                    false => parse_quote! { format!("{}: {}", #start, format!(#(#rest),*)) },
+                };
+                // They are only looked at, and once.
+                Some(parse_quote! {
+                    match (&#one, &#other) {
+                        (left, right) => if (*left == *right) != #is_equal {
+                            panic(format!("{}\n  left: {:?}\n right: {:?}", #said, left, right))
+                        }
+                    }
                 })
             }
             _ => self.made(call),
@@ -212,7 +242,93 @@ fn arguments(tokens: TokenStream) -> Option<Punctuated<Expr, Token![,]>> {
     arguments.parse2(tokens).ok()
 }
 
-/// The ones of a `thread_local!`. There is only one thread, so they are like the others.
+/// What a panic says. It is a `&str` when there is nothing to write in it.
+fn said(tokens: TokenStream, start: &str) -> Option<Expr> {
+    let all = arguments(tokens.clone())?;
+    let text = match all.first() {
+        Some(Expr::Lit(it)) => match &it.lit {
+            syn::Lit::Str(it) => Some(it.value()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if all.is_empty() {
+        let text = if start.is_empty() {
+            "explicit panic"
+        } else {
+            start
+        };
+        return Some(parse_quote! { #text });
+    }
+    // The compiler writes there the values that are literal.
+    let text = text.map(|text| {
+        let mut values = all.iter().skip(1);
+        let mut parts = text.split("{}");
+        let mut whole = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let value = match values.next() {
+                Some(Expr::Lit(it)) => match &it.lit {
+                    syn::Lit::Str(it) => it.value(),
+                    syn::Lit::Int(it) if it.suffix().is_empty() => it.base10_digits().to_owned(),
+                    _ => return text,
+                },
+                _ => return text,
+            };
+            whole += &value;
+            whole += part;
+        }
+        match values.next() {
+            Some(_) => text,
+            None => whole,
+        }
+    });
+    let is_plain = text.as_ref().is_some_and(|text| {
+        let text = text.replace("{{", "").replace("}}", "");
+        !text.contains(['{', '}'])
+    });
+    if start.is_empty() {
+        if is_plain {
+            let text = text?.replace("{{", "{").replace("}}", "}");
+            return Some(parse_quote! { #text });
+        }
+        return Some(parse_quote! { format!(#tokens) });
+    }
+    Some(parse_quote! { format!("{}: {}", #start, format!(#tokens)) })
+}
+
+/// Some code as someone would write it.
+fn written(it: &Expr) -> String {
+    let mut text = quote::quote!(#it).to_string();
+    let tight = [
+        (" . ", "."),
+        (" (", "("),
+        ("( ", "("),
+        (" )", ")"),
+        (" [", "["),
+        ("[ ", "["),
+        (" ]", "]"),
+        (" ,", ","),
+        (" :: ", "::"),
+        ("! ", "!"),
+        (" ?", "?"),
+    ];
+    for (loose, tight) in tight {
+        text = text.replace(loose, tight);
+    }
+    // One alone is a reference, and two are not.
+    text = text.replace(" & ", " &");
+    if let Some(rest) = text.strip_prefix("& ") {
+        text = format!("&{rest}");
+    }
+    for sign in [
+        "==", "&&", "||", "+", "-", "/", "<", ">", "%", "<=", ">=", "!=",
+    ] {
+        text = text.replace(&format!(" {sign}("), &format!(" {sign} ("));
+    }
+    text
+}
+
+/// The ones of a `thread_local!`. The attribute says that each thread has its own.
 pub fn statics(call: &syn::Macro) -> Vec<Item> {
     let statics = |input: ParseStream| {
         let mut items = Vec::new();
@@ -226,7 +342,9 @@ pub fn statics(call: &syn::Macro) -> Vec<Item> {
             input.parse::<Token![=]>()?;
             let value: Expr = input.parse()?;
             input.parse::<Option<Token![;]>>()?;
-            items.push(parse_quote! { #(#attributes)* #vis static #name: #ty = #value; });
+            items.push(
+                parse_quote! { #(#attributes)* #vis static #name: #ty = #[thread_local] (#value); },
+            );
         }
         Ok(items)
     };

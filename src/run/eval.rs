@@ -17,6 +17,7 @@ use super::{
     later::{Found, Rest},
     memory::{Memory, pointee},
     native,
+    threads::{Threads, out_of, out_of_range},
     ty::{ANY, Float, POINTER, Ty, Whole},
     value::{At, Closure, Kind, Place, Range, Shared, Value, Values, item},
     wait::{Body, Code, Frame, Plan, Running, Task, Where},
@@ -42,9 +43,28 @@ pub enum Exit<'a> {
     Continue(Option<String>),
     /// Its `async` has to wait.
     Wait,
+    /// It panics, with what it says.
+    Panic(Value<'a>),
     /// It can't be followed any more.
     Stop(String),
 }
+
+impl Exit<'_> {
+    /// Why it can't go on, if nobody can do anything about it.
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::Stop(reason) => Some(reason.clone()),
+            Self::Panic(with) => Some(match native::text_of(with) {
+                text if text.is_empty() => "it panics".into(),
+                text => format!("it panics: {text}"),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Something that is made once: where it is written, for which type, and for which thread.
+pub type Once = (*const Expr, Option<Rc<Ty>>, usize);
 
 pub type Result<'a, T = Value<'a>> = std::result::Result<T, Exit<'a>>;
 
@@ -54,7 +74,7 @@ pub struct Machine<'a> {
     pub globals: BTreeMap<Name, Value<'a>>,
     pub notes: BTreeSet<String>,
     /// The constants that were already asked for, by where they are written.
-    pub(super) constants: HashMap<(*const Expr, Option<Rc<Ty>>), Shared<Value<'a>>>,
+    pub(super) constants: HashMap<Once, Shared<Value<'a>>>,
     /// What the types of the `let`s are, by how they are used after.
     pub(super) later: HashMap<*const Pat, Found>,
     /// What nobody has any more, before its `drop` is followed.
@@ -68,6 +88,7 @@ pub struct Machine<'a> {
     pub(super) memory: Memory<'a>,
     /// Whether a type says which parts of it are references.
     pub(super) keeps_references: bool,
+    pub threads: Threads<'a>,
     pub(super) steps: usize,
     pub(super) depth: usize,
 }
@@ -86,6 +107,7 @@ impl<'a> Machine<'a> {
             plans: HashMap::new(),
             memory: Memory::default(),
             keeps_references: false,
+            threads: Threads::default(),
             steps: 0,
             depth: 0,
         }
@@ -150,7 +172,7 @@ impl<'a> Machine<'a> {
                         syn::visit::Visit::visit_block(&mut names, &it.block);
                         self.captured(names, at)
                     }
-                    None => at.clone(),
+                    None => at.until_now(),
                 };
                 let returns = match want.is("Future") {
                     true => want.arg(0).clone(),
@@ -192,7 +214,7 @@ impl<'a> Machine<'a> {
                         syn::visit::Visit::visit_expr(&mut names, &it.body);
                         self.captured(names, at)
                     }
-                    None => at.clone(),
+                    None => at.until_now(),
                 },
             })),
             Expr::Block(it) => {
@@ -689,11 +711,11 @@ impl<'a> Machine<'a> {
             (Value::Map(map), key) => {
                 let found = self.find_key(map, &key)?;
                 let entry = found.map(|index| map.borrow().entries[index].1.clone());
-                return entry.ok_or_else(|| Exit::Stop("it looks for something missing".into()));
+                return entry.ok_or_else(|| Exit::Panic(Value::text("no entry found for key")));
             }
             (Value::List(list), Value::Range(range)) => {
                 let Some((start, end)) = native::bounds(&range, list.len()) else {
-                    return Err(Exit::Stop("it goes out of a list".into()));
+                    return Err(out_of_range(&range, list.len()));
                 };
                 if is_place {
                     Value::of_kind(Kind::View, (start..end).map(|index| item(list, index)))
@@ -702,9 +724,7 @@ impl<'a> Machine<'a> {
                 }
             }
             (Value::List(list), index) => match index.count() {
-                Some(index) if index >= list.len() => {
-                    return Err(Exit::Stop("it goes out of a list".into()));
-                }
+                Some(index) if index >= list.len() => return Err(out_of(list.len(), index)),
                 Some(index) if is_place => item(list, index),
                 Some(index) => list.get(index).unwrap_or(Value::Unknown),
                 None => Value::Unknown,
@@ -840,7 +860,12 @@ impl<'a> Machine<'a> {
                         if self.gives_own(&init.expr, at) {
                             at.own(&it.ident.to_string());
                         }
-                        at.say(&it.ident.to_string(), &said.with(ty));
+                        let mut said = said.with(ty);
+                        // What it doesn't have can only be known by how it was asked for.
+                        if said.is_any() && matches!(value, Value::Error(_) | Value::Option(None)) {
+                            said = self.known(&init.expr, at);
+                        }
+                        at.say(&it.ident.to_string(), &said);
                     }
                     if let Some((_, other)) = &init.diverge
                         && fits != Some(true)
@@ -1228,7 +1253,18 @@ impl<'a> Machine<'a> {
                 self.values(&values)?.unwrap_or_default(),
             ));
         }
-        Ok(native::arithmetic(name, &left.open(), &right.open()))
+        let (left, right) = (left.open(), right.open());
+        if let (Value::Integer(..), Value::Integer(0, _)) = (&left, &right) {
+            match name {
+                "div" => return self.panics(Value::str("attempt to divide by zero")),
+                "rem" => {
+                    let text = "attempt to calculate the remainder with a divisor of zero";
+                    return self.panics(Value::str(text));
+                }
+                _ => {}
+            }
+        }
+        Ok(native::arithmetic(name, &left, &right))
     }
 }
 

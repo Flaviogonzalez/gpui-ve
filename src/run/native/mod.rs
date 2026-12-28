@@ -34,7 +34,7 @@ use crate::{Length, read::source::Name};
 pub use self::{
     function::default_of,
     gpui::structure,
-    hold::cell_of,
+    hold::{atomic, cell_of, is_around},
     number::{arithmetic, measure},
     task::{failed, polled, source, tried},
     written::path_text,
@@ -686,15 +686,7 @@ impl<'a> Machine<'a> {
             Value::Element(element) => return self.element_method(element, name, given),
             Value::Style(rules) => return self.style_method(rules, name, given),
             Value::Struct(it) => match it.ty.foreign() {
-                Some("Sender" | "SyncSender" | "Receiver") => {
-                    let queue = it.get("0").unwrap_or(Value::Unknown);
-                    self.channel_method(&queue, name, &given)?
-                }
                 Some("Entry") => self.entry_method(read, name, &given)?,
-                Some("Scope") if name == "spawn" => {
-                    let value = self.call(&given[0], vec![Value::Unknown], &ANY)?;
-                    Some(Value::cell("JoinHandle", value))
-                }
                 Some(ty) if ty.starts_with("debug_") => self.builder_method(it, name, &given)?,
                 _ if self.can_go_through(read) => {
                     let iter = self.iter(read.clone())?;
@@ -807,7 +799,7 @@ impl<'a> Machine<'a> {
             Value::Char(char) => text::char_method(*char, name, &given),
             Value::Color(color) => gpui::color_method(*color, name, &given),
             Value::Duration(it) => match name {
-                "elapsed" => Some(Value::Duration(Default::default())),
+                "elapsed" => Some(Value::Duration(self.threads.clock.saturating_sub(*it))),
                 "duration_since" => {
                     let less = number::duration_method(*it, "saturating_sub", &given);
                     less.map(|less| {
@@ -876,6 +868,10 @@ impl<'a> Machine<'a> {
         Ok(match (name, given) {
             ("to_owned", []) if matches!(this, Value::Text(_)) => Some(Value::text(text_of(this))),
             ("clone" | "to_owned", []) => Some(self.cloned(this)),
+            // What a `thread_local!` has, when it is not a cell.
+            ("with", [by @ (Value::Closure(_) | Value::Native(_))]) => {
+                Some(self.call(by, vec![this.clone()], want)?)
+            }
             // An error that doesn't come from another one.
             ("source", []) => match this {
                 Value::Text(_) => Some(Value::Option(None)),

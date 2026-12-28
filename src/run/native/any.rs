@@ -3,7 +3,7 @@
 use crate::run::{
     call::type_of,
     eval::{Machine, Result},
-    ty::{ANY, ARRAY, SLICE, TUPLE, Ty, Whole},
+    ty::{ARRAY, SLICE, TUPLE, Ty, Whole},
     value::Value,
 };
 
@@ -146,12 +146,6 @@ impl<'a> Machine<'a> {
             ("TypeId", "of", []) => id(generic.held()),
             (_, "type_name", []) => name_of(generic),
             (_, "type_name_of_val", [it]) => name_of(&type_of(it)),
-            ("panic", "catch_unwind", [by]) => match self.call(by, Vec::new(), &ANY) {
-                Err(crate::run::eval::Exit::Stop(text)) if text == "it panics" => {
-                    Value::error(Value::Unknown)
-                }
-                value => Value::good(value?),
-            },
             ("panic", "AssertUnwindSafe", [by]) => by.clone(),
             _ => return Ok(None),
         }))
