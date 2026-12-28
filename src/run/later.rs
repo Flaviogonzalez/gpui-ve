@@ -433,7 +433,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn given_to_method(&mut self, base: &Ty, name: &str) -> Vec<Ty> {
+    pub fn given_to_method(&mut self, base: &Ty, name: &str) -> Vec<Ty> {
         if let Some(function) = self.index.functions(&base.name, name).first() {
             let mut function = (*function).clone();
             function.this = Some(Rc::new(base.clone()));

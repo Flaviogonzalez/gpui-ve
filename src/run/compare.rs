@@ -27,7 +27,7 @@ impl<'a> Machine<'a> {
         Ok(match (&one, &other) {
             (Value::Integer(a, _), Value::Integer(b, _)) => Some(a.cmp(b)),
             (Value::Unit, Value::Unit) => Some(Ordering::Equal),
-            (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            (Value::Text(a), Value::Text(b)) => Some((**a).cmp(&**b)),
             (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
@@ -116,7 +116,7 @@ impl<'a> Machine<'a> {
             (Value::Unknown, _) | (_, Value::Unknown) => None,
             (Value::Unit, Value::Unit) => Some(true),
             (Value::Integer(a, _), Value::Integer(b, _)) => Some(a == b),
-            (Value::Text(a), Value::Text(b)) => Some(a == b),
+            (Value::Text(a), Value::Text(b)) => Some(**a == **b),
             (Value::Text(a), Value::Default) | (Value::Default, Value::Text(a)) => {
                 Some(a.is_empty())
             }

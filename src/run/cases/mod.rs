@@ -29,7 +29,10 @@ macro_rules! cases {
 }
 
 cases!(
+    any,
     cells,
+    chars,
+    parts,
     collections,
     convert,
     drops,

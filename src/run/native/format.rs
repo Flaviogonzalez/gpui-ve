@@ -5,7 +5,7 @@ use syn::Expr;
 use crate::run::{
     eval::{Machine, Result},
     ty::{ANY, Float, Whole},
-    value::{At, Formatter, Kind, Spec, Value, shared},
+    value::{At, Formatter, Iter, Kind, Spec, Value, shared},
 };
 
 type Shown<'a> = Result<'a, Option<String>>;
@@ -117,6 +117,13 @@ impl<'a> Machine<'a> {
                 Some(format!("{}rem", number(*it, Float::F32, spec)))
             }
             Value::Default => Some(String::new()),
+            // `to_uppercase` of a letter, and what is escaped.
+            Value::Iter(it) => match &*it.borrow() {
+                Iter::Items(all) if all.iter().all(|it| matches!(it, Value::Char(_))) => {
+                    Some(pad(all.iter().map(super::text_of).collect(), spec, false))
+                }
+                _ => None,
+            },
             _ => None,
         })
     }
@@ -176,7 +183,7 @@ impl<'a> Machine<'a> {
         }
         Ok(match &value {
             Value::Unit => Some("()".into()),
-            Value::Text(text) => Some(pad(format!("{text:?}"), spec, false)),
+            Value::Text(text) => Some(pad(format!("{:?}", &**text), spec, false)),
             Value::Char(char) => Some(pad(format!("{char:?}"), spec, false)),
             Value::Number(value, float) if spec.places.is_none() => {
                 let text = match float {
@@ -591,7 +598,7 @@ pub fn fault<'a>(ty: &str, kind: &str, text: &str) -> Value<'a> {
 fn fault_text(value: &Value) -> Option<String> {
     match value {
         Value::Variant(it) if it.ty.foreign().is_some() => match &it.fields[..] {
-            [(name, Value::Text(text))] if name == "text" => Some(text.to_string()),
+            [(name, Value::Text(text)), ..] if name == "text" => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -604,6 +611,28 @@ fn fault_debug(value: &Value) -> Option<String> {
         return None;
     };
     let ty = it.ty.foreign()?;
+    let part = |name: &str| {
+        it.fields
+            .iter()
+            .find(|it| it.0 == name)
+            .map(|it| it.1.clone())
+    };
+    if let (Some(at), Some(Value::Option(short))) = (part("valid_up_to"), part("error_len")) {
+        let short = short.map(|it| it.whole().unwrap_or_default());
+        let at = at.whole()?;
+        let error = format!("Utf8Error {{ valid_up_to: {at}, error_len: {short:?} }}");
+        let Some(Value::List(bytes)) = part("bytes") else {
+            return Some(error);
+        };
+        let bytes = super::bytes(&bytes.all())?;
+        return Some(format!("{ty} {{ bytes: {bytes:?}, error: {error} }}"));
+    }
+    if let Some(Value::Text(debug)) = part("debug") {
+        return Some(debug.to_string());
+    }
+    if let Some(code) = part("code") {
+        return Some(format!("{ty} {{ code: {} }}", code.whole()?));
+    }
     Some(match &it.name[..] {
         "" => format!("{ty}(())"),
         "Address" => fault_text(value)?,

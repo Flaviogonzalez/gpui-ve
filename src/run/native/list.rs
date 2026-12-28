@@ -4,7 +4,7 @@ use std::{cmp::Ordering, rc::Rc};
 
 use crate::run::{
     eval::{Exit, Machine, Result, settle},
-    ty::{ANY, Ty},
+    ty::{ANY, Ty, Whole},
     value::{Kind, List, Map, Place, Value, Values, item},
 };
 
@@ -590,14 +590,21 @@ impl<'a> Machine<'a> {
             }
             ("each_ref", []) => Value::List(list.clone()),
             ("escape_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase", []) => {
-                let text = super::bytes(&list.all()).and_then(|it| String::from_utf8(it).ok());
-                let text = match (text, name) {
-                    (Some(text), "to_ascii_uppercase") => text.to_ascii_uppercase(),
-                    (Some(text), "to_ascii_lowercase") => text.to_ascii_lowercase(),
-                    (Some(text), _) => return Ok(Some(Value::text(text))),
-                    (None, _) => return Ok(None),
+                let Some(mut all) = super::bytes(&list.all()) else {
+                    return Ok(None);
                 };
-                Value::list(super::text::bytes(&text))
+                match name {
+                    "to_ascii_uppercase" => all.make_ascii_uppercase(),
+                    "to_ascii_lowercase" => all.make_ascii_lowercase(),
+                    _ => {
+                        let text = all.escape_ascii().to_string();
+                        return Ok(Some(Value::items(text.chars().map(Value::Char))));
+                    }
+                }
+                Value::list(
+                    all.into_iter()
+                        .map(|it| Value::Integer(it.into(), Whole::U8)),
+                )
             }
             // What is not of a list is of going through it.
             _ => {

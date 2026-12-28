@@ -88,7 +88,9 @@ impl<'a> Machine<'a> {
                     self.put(&list, &items)?;
                     Value::Element(list)
                 }
-                ("__slot", [Value::Text(name)]) if before.is_none() => Value::Slot(name.clone()),
+                ("__slot", [Value::Text(name)]) if before.is_none() => {
+                    Value::Slot(name.text.clone())
+                }
                 _ => return Ok(None),
             },
         }))

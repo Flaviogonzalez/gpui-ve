@@ -16,6 +16,9 @@ use super::{
 };
 use crate::read::source::{Name, segments};
 
+/// The types of a text.
+const TEXTS: [&str; 3] = ["str", "String", "SharedString"];
+
 const DEEPEST: usize = 250;
 
 /// What a path that is not a local name leads to.
@@ -648,6 +651,14 @@ impl<'a> Machine<'a> {
             }
             Target::Default(ty) => self.default_of(&ty),
             Target::Maker(mut ty, variant) => {
+                // `Type::<T>(…)`, `Type::<T>::Variant(…)` or `Variant::<T>(…)`.
+                if ty.args.is_empty()
+                    && let Expr::Path(called) = bare(&it.func)
+                {
+                    let last = called.path.segments.iter().rev().take(2);
+                    let mut given = last.map(|it| self.given_types(&it.arguments, at));
+                    ty.args = given.find(|it| !it.is_empty()).unwrap_or_default();
+                }
                 if want.held().name == ty.name {
                     ty = ty.with(want.held().clone());
                 }
@@ -697,6 +708,11 @@ impl<'a> Machine<'a> {
                     Some("Some" | "Ok") => want.arg(0).clone(),
                     Some("Err") => want.arg(1).clone(),
                     Some("new") => want.held().clone(),
+                    // `vec![…]`.
+                    Some("vec") if path.len() == 1 => Ty::new(
+                        ARRAY,
+                        want.held().args.first().cloned().into_iter().collect(),
+                    ),
                     _ => ANY.clone(),
                 };
                 // The type that is written before the last name: `Vec::<u8>::from`.
@@ -777,7 +793,10 @@ impl<'a> Machine<'a> {
         };
         let mut at = At::new(home, Some(Rc::new(ty.clone())));
         let names = generics.params.iter().filter_map(generic::name);
-        at.generics = Rc::new(names.zip(ty.args.iter().cloned()).collect());
+        // The ones that nobody said are not known, instead of a type with that name.
+        let args = ty.args.iter().cloned();
+        let args = args.chain(std::iter::repeat_with(|| ANY.clone()));
+        at.generics = Rc::new(names.zip(args).collect());
         let mut types = Vec::new();
         for (index, field) in fields.into_iter().flatten().enumerate() {
             let name = match &field.ident {
@@ -842,7 +861,9 @@ impl<'a> Machine<'a> {
             },
             Value::Integer(_, whole) => whole.name() == name,
             Value::Number(_, float) => Float::of(name) == Some(*float),
-            Value::Text(_) => matches!(name, "str" | "String" | "SharedString"),
+            Value::Text(it) if it.ty == name => true,
+            Value::Text(_) if TEXTS.contains(&name) => return None,
+            Value::Text(_) => false,
             Value::Bool(_) => name == "bool",
             Value::Char(_) => name == "char",
             Value::Color(_) => matches!(name, "Hsla" | "Rgba"),
@@ -988,7 +1009,16 @@ impl<'a> Machine<'a> {
             _ => want,
         };
         drop(read);
-        let types = native::given_to(&there, &name);
+        let mut types = native::given_to(&there, &name);
+        // A list without anything can't say of what it is, but how it is written can.
+        let is_filled = matches!(
+            name.as_str(),
+            "push" | "push_back" | "push_front" | "insert" | "resize" | "fill" | "set" | "replace"
+        );
+        if types.is_empty() && is_filled && it.args.iter().any(does_more) {
+            let of = self.known(&it.receiver, at);
+            types = self.given_to_method(&of, &name);
+        }
         let arguments = self.arguments(&it.args, at, &types)?;
         if takes_it(&name) {
             self.moves_out(&it.receiver, &there, at)?;
@@ -1100,6 +1130,12 @@ impl<'a> Machine<'a> {
                 if let Some(function) = self.index.functions(&base.name, &name).first() {
                     let mut function = (*function).clone();
                     function.this = Some(Rc::new(base));
+                    if let Some(given) = &it.turbofish {
+                        let names = function.sig.generics.params.iter();
+                        let names = names.filter_map(generic::name);
+                        let said = names.zip(self.turbofish(given, at));
+                        function.generics = Rc::new(said.collect());
+                    }
                     return self.gives(&function);
                 }
                 let maybe = |ty: &Ty| Ty::new("Option", vec![ty.clone()]);
@@ -1138,9 +1174,11 @@ impl<'a> Machine<'a> {
     }
 
     fn gives(&mut self, function: &Function<'a>) -> Ty {
-        // It is another one each time.
+        // It is another one each time, if it is not said there.
+        let mut open = open_names(function);
+        open.retain(|name| !function.generics.iter().any(|it| it.0 == *name));
         if let ReturnType::Type(_, ty) = &function.sig.output
-            && Open::is_in(&open_names(function), ty)
+            && Open::is_in(&open, ty)
         {
             return ANY.clone();
         }
@@ -1470,6 +1508,15 @@ impl<'a> Machine<'a> {
 
     /// `into()`, with the `From` that the code has for it.
     pub fn convert(&mut self, value: Value<'a>, to: &Ty) -> Result<'a> {
+        if to.is("Cow") && !matches!(value.read(), Value::Variant(it) if it.ty.is("Cow")) {
+            let is_own = match value.open() {
+                Value::Text(it) => it.ty != "str",
+                Value::List(it) => it.kind == Kind::Vec,
+                _ => true,
+            };
+            let name = if is_own { "Owned" } else { "Borrowed" };
+            return Ok(native::made("Cow", name, vec![("0".into(), value)]));
+        }
         let to = to.held();
         if to.is_any() || value.open().ty().is_some_and(|ty| ty.name == to.name) {
             return Ok(value);
@@ -1504,6 +1551,11 @@ impl<'a> Machine<'a> {
         }
         let ty = ty.held();
         Ok(match &value {
+            // A `&String` is given where a `&str` is asked.
+            Value::Text(it) => match TEXTS.iter().find(|name| ty.is(name)) {
+                Some(name) if *name != it.ty => Value::text_as(it.text.clone(), name),
+                _ => value,
+            },
             Value::Default => self.default_of(ty)?,
             Value::Integer(it, Whole::Any) => {
                 let name = ty.foreign().unwrap_or_default();
@@ -1713,7 +1765,7 @@ pub fn type_of(value: &Value) -> Ty {
         Value::Integer(_, whole) => one(whole.name()),
         Value::Number(_, Float::F32) => one("f32"),
         Value::Number(..) => one("f64"),
-        Value::Text(_) => one("String"),
+        Value::Text(it) => one(it.ty),
         Value::Char(_) => one("char"),
         Value::Length(_) => one("Pixels"),
         Value::Color(_) => one("Hsla"),
@@ -1736,6 +1788,19 @@ pub fn type_of(value: &Value) -> Ty {
                 args.push(one(&list.len().to_string()));
             }
             Ty::new(name, args)
+        }
+        Value::Good(it) => Ty::new("Result", vec![type_of(it), ANY.clone()]),
+        Value::Error(it) => Ty::new("Result", vec![ANY.clone(), type_of(it)]),
+        Value::Counted(it) => Ty::new("Rc", vec![type_of(it)]),
+        Value::Cell(it) => Ty::new(it.ty, vec![type_of(&it.value.borrow())]),
+        Value::Map(map) => {
+            let map = map.borrow();
+            let name = if map.is_sorted { "BTreeMap" } else { "HashMap" };
+            let first = map.entries.first();
+            Ty::new(
+                name,
+                first.map_or(Vec::new(), |it| vec![type_of(&it.0), type_of(&it.1)]),
+            )
         }
         Value::Tuple(values) => Ty::new(TUPLE, values.iter().map(type_of).collect()),
         Value::Unit => one(TUPLE),

@@ -194,11 +194,17 @@ pub fn fitted<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
     };
     Some(match whole.fits(number) {
         true => Value::good(Value::Integer(number, whole)),
-        false => Value::error(fault(
-            "TryFromIntError",
-            "",
-            "out of range integral type conversion attempted",
-        )),
+        // The one that Rust gives, that is not the same in all its versions.
+        false => {
+            let error = u8::try_from(if number < 0 { -1i32 } else { 300 });
+            let (text, debug) = match error {
+                Err(error) => (error.to_string(), format!("{error:?}")),
+                Ok(_) => Default::default(),
+            };
+            let debug = ("debug".to_owned(), Value::text(debug));
+            let fields = vec![("text".to_owned(), Value::text(text)), debug];
+            Value::error(super::made("TryFromIntError", "", fields))
+        }
     })
 }
 

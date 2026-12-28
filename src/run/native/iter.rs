@@ -736,7 +736,7 @@ impl<'a> Machine<'a> {
             }
             ("find_map", [by]) => {
                 while let Some(value) = self.next(&from)? {
-                    let found = self.call(by, vec![value], &ANY)?.read();
+                    let found = self.call(by, vec![value], want)?.read();
                     if matches!(found, Value::Option(Some(_))) {
                         return Ok(Some(found));
                     }
