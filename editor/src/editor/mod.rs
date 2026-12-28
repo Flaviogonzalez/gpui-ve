@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_ve::{Component, Place};
 
-use crate::canvas::{Canvas, Tool, WriteText};
+use crate::canvas::{AskLooks, Canvas, Tool, WriteText};
 use crate::document::Document;
 use crate::panels::{catalog_dialog, inspector, side, toolbar};
 use crate::project::Project;
@@ -57,6 +57,10 @@ impl Editor {
             if let Some(text) = editor.document.read(cx).read(Property::Text) {
                 editor.write(Property::Text, text, cx);
             }
+        })
+        .detach();
+        cx.subscribe(&canvas, |editor, _, AskLooks(wanted), cx| {
+            editor.ask_looks(wanted.clone(), cx);
         })
         .detach();
         // The states of the view are in the user's code, which is changed with another program.

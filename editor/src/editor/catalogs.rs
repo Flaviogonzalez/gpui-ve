@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use gpui::{AsyncApp, ClipboardItem, Context, KeyDownEvent, PathPromptOptions, WeakEntity, Window};
 
 use super::Editor;
-use crate::document::Document;
+use crate::document::{Document, Wanted};
 use crate::project::{Failure, Item, Project, Shelf};
 
 /// What the panel of the left shows.
@@ -51,7 +51,7 @@ pub(crate) struct Catalogs {
     /// Which project this is of, to drop what was asked for another one.
     project: usize,
     /// When its files changed, as they were last read.
-    stamp: [Option<SystemTime>; 2],
+    stamp: [Option<SystemTime>; 3],
 }
 
 /// The one that is offered first.
@@ -113,6 +113,27 @@ impl Editor {
         });
     }
 
+    /// Follows the code of some components, to know what they look like.
+    pub(super) fn ask_looks(&mut self, wanted: Vec<Wanted>, cx: &mut Context<Self>) {
+        let Some(painter) = self.catalogs.shelf.painter.clone() else {
+            return;
+        };
+        let times = self.document.read(cx).catalogs().times();
+        let job = move |_: &Project| painter.paint(wanted);
+        self.work(cx, job, move |editor, painted, cx| {
+            editor.document.update(cx, |document, cx| {
+                let catalogs = document.catalogs_mut();
+                // The code can be another one by now, and then they were asked again.
+                if catalogs.times() == times {
+                    for (wanted, drawn) in painted {
+                        catalogs.show(wanted, drawn);
+                    }
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     /// Does something with the project out of the window.
     fn work<T: Send + 'static>(
         &self,
@@ -164,9 +185,16 @@ impl Editor {
             return;
         };
         let catalogs = &self.catalogs;
-        if catalogs.busy.is_none() && !catalogs.is_reading && project.stamp() != catalogs.stamp {
+        if catalogs.busy.is_some() || catalogs.is_reading {
+            return;
+        }
+        let (now, before) = (project.stamp(), catalogs.stamp);
+        if now != before {
             self.catalogs.problem = None;
             self.read_shelf(cx);
+        }
+        // The code of a component says nothing about what the catalogs have.
+        if now[..2] != before[..2] {
             self.catalogs.items = None;
             self.list_items(cx);
         }

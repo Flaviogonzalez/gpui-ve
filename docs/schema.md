@@ -110,7 +110,7 @@ It can't tell whether the Rust in the templates is true. For that, `examples/sam
 
 `examples/measures.rs` does the same for every style method that takes a length, with each of its units, and for the layouts and places. It compiles with gpui 0.3.0. In a render of a row, a column, a grid cell and an absolute element, each one was where it should.
 
-The body is not covered by that. Only one is written, the `Button` of gpui-catalog, and only its names are checked. Nothing has drawn it or compared it with the real one.
+The body is not covered by that. Only one is written, the `Button` of gpui-catalog, and only its names are checked. Nothing has compared it with the real one. The editor doesn't use it: it gets the bodies from the code, with the [runner](runner.md).
 
 ## Where it bends
 

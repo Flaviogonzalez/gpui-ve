@@ -89,7 +89,7 @@ fn of_view(document: &Document) -> Vec<Div> {
         let names = names.map(|property| SharedString::from(property.name.clone()));
         sections.push(section("Properties").children(names));
     }
-    let notes = notes(document.components());
+    let notes = notes(document);
     if !notes.is_empty() {
         let notes = notes.into_iter().map(SharedString::from);
         sections.push(section("Not drawn as it is").children(notes));

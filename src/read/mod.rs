@@ -5,6 +5,7 @@
 //! the methods that take `self` and return it. What it can't describe, it reports.
 
 pub(crate) mod files;
+pub(crate) mod macros;
 pub(crate) mod source;
 #[cfg(test)]
 mod tests;
@@ -57,13 +58,14 @@ pub fn read(
     crates: &[(String, PathBuf)],
 ) -> io::Result<(Vec<Component>, Vec<Skipped>)> {
     let mut source = Source::open(root)?;
+    source.expand();
     for (name, root) in crates {
         source.add_crate(name, root)?;
     }
     Ok(describe(&source, folder))
 }
 
-fn describe(source: &Source, folder: &str) -> (Vec<Component>, Vec<Skipped>) {
+pub(crate) fn describe(source: &Source, folder: &str) -> (Vec<Component>, Vec<Skipped>) {
     let mut components = Vec::new();
     let mut skipped = Vec::new();
     for (module, content) in &source.modules {
@@ -72,28 +74,19 @@ fn describe(source: &Source, folder: &str) -> (Vec<Component>, Vec<Skipped>) {
         }
         let traits = Traits::of(&content.items);
         for item in &content.items {
-            let (name, docs, macro_made) = match item {
-                Item::Struct(item) if is_component(item) => {
-                    (item.ident.to_string(), &item.attrs, false)
+            let (name, docs) = match item {
+                Item::Struct(item) if is_component(item) => (item.ident.to_string(), &item.attrs),
+                Item::Macro(item) => {
+                    skipped.extend(unread_macro(module, item));
+                    continue;
                 }
-                Item::Macro(item) => match made_by_part(item) {
-                    Some(name) => (name, &item.attrs, true),
-                    None => {
-                        skipped.extend(unread_macro(module, item));
-                        continue;
-                    }
-                },
                 _ => continue,
             };
             let mut reader = Reader::new(source, [module.clone(), vec![name.clone()]].concat());
             reader
                 .imports
                 .insert(format!("crate::{}::{name}", module.join("::")));
-            let create = if macro_made {
-                Ok(format!("{name}::new()"))
-            } else {
-                reader.component()
-            };
+            let create = reader.component();
             skipped.append(&mut reader.skipped);
             let create = match create {
                 Ok(create) => create,
@@ -106,10 +99,7 @@ fn describe(source: &Source, folder: &str) -> (Vec<Component>, Vec<Skipped>) {
                     continue;
                 }
             };
-            reader.traits(
-                macro_made || traits.parent.contains(&name),
-                macro_made || traits.styled.contains(&name),
-            );
+            reader.traits(traits.parent.contains(&name), traits.styled.contains(&name));
             skipped.append(&mut reader.skipped);
             components.push(Component {
                 name,
@@ -1054,7 +1044,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The components of a file that take styles and children, by macro or by `impl`.
+/// The components of a file that take styles and children.
 #[derive(Default)]
 struct Traits {
     styled: BTreeSet<String>,
@@ -1065,31 +1055,13 @@ impl Traits {
     fn of(items: &[Item]) -> Self {
         let mut traits = Self::default();
         for item in items {
-            let (name, types) = match item {
-                Item::Macro(item) => {
-                    let text = item.mac.tokens.to_string();
-                    let types = text.split(',').map(|name| name.trim().to_owned()).collect();
-                    (segments(&item.mac.path).pop(), types)
-                }
-                Item::Impl(item) => {
-                    let name = item
-                        .trait_
-                        .as_ref()
-                        .and_then(|(_, path, _)| segments(path).pop());
-                    (
-                        name,
-                        segments_of(&item.self_ty)
-                            .and_then(|mut path| path.pop())
-                            .into_iter()
-                            .collect(),
-                    )
-                }
-                _ => continue,
-            };
-            let types: Vec<String> = types;
-            match name.as_deref() {
-                Some("styled" | "Styled") => traits.styled.extend(types),
-                Some("parent" | "ParentElement") => traits.parent.extend(types),
+            let Item::Impl(item) = item else { continue };
+            let implemented = item.trait_.as_ref();
+            let implemented = implemented.and_then(|(_, path, _)| segments(path).pop());
+            let ty = segments_of(&item.self_ty).and_then(|mut path| path.pop());
+            match implemented.as_deref() {
+                Some("Styled") => traits.styled.extend(ty),
+                Some("ParentElement") => traits.parent.extend(ty),
                 _ => {}
             }
         }
@@ -1110,27 +1082,10 @@ fn is_component(item: &ItemStruct) -> bool {
         })
 }
 
-/// The name in `part!(/** docs */ Name, |base, cx| ...)`, the macro of gpui-catalog for a
-/// component that only has styles and children.
-fn made_by_part(item: &ItemMacro) -> Option<String> {
-    if !item.mac.path.is_ident("part") {
-        return None;
-    }
-    item.mac
-        .tokens
-        .clone()
-        .into_iter()
-        .find_map(|token| match token {
-            proc_macro2::TokenTree::Ident(name) => Some(name.to_string()),
-            _ => None,
-        })
-}
-
-/// Any other macro may be hiding a component.
+/// A macro that could not be expanded may be hiding a component.
 fn unread_macro(module: &Name, item: &ItemMacro) -> Option<Skipped> {
     let called = segments(&item.mac.path).pop()?;
-    let known = ["macro_rules", "styled", "parent"].contains(&called.as_str());
-    (!known).then(|| Skipped {
+    (called != "macro_rules").then(|| Skipped {
         component: module.join("::"),
         method: String::new(),
         reason: format!("it uses the macro `{called}!`, and what it makes is not read"),

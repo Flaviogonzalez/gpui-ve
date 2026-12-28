@@ -27,7 +27,7 @@ It relies on how builders are written in Rust, not on the names of a catalog:
 
 The default of a value is what `new` gives to the field that the method sets. When the method only passes it on, as in `self.base = self.base.disabled(disabled)`, it is looked for there.
 
-It also knows three macros of gpui-catalog: `styled!`, `parent!` and `part!`. This is the only thing that is particular to a catalog. No rule names a component.
+The macros that the catalog writes with `macro_rules!` are expanded first, so what they make is read like the rest. No rule names a component, a macro nor anything else of a catalog.
 
 To follow a type out of the catalog, it needs the code of the crate that has it: `gpui=<path>/src/gpui.rs` in the example. Without it, it still reads the catalog, but reports `Axis` as a type that it doesn't know.
 
@@ -40,17 +40,17 @@ On 2026-12-27, with `cargo run --example read`:
 - `Select`: `accessibility_label` is called `label`.
 - `Dialog`: the same difference. Also, an argument of `on_open_change` is called `value` instead of `open`, and whether it starts open is one more property, where by hand it was always closed.
 
-`HeadlessButton` is not in `components`, so it is not read. Bodies are not read either.
+`HeadlessButton` is not in `components`, so it is not read. Bodies are not in the descriptions: the [runner](runner.md) gets them.
 
 So what needs a correction is names: `label` is the visible text in some components and the name for screen readers in others, and only the documentation tells them apart. Nothing reads corrections yet.
 
 ## In the whole catalog
 
-It describes 46 components, with 351 properties. A view with all of them, written by `examples/sample.rs`, compiles against gpui-catalog. That proves that the code of the descriptions is right. It doesn't prove the defaults, or that a name means what it seems.
+It describes 53 components, with 375 properties. A view with 46 of them, written by `examples/sample.rs`, compiled against gpui-catalog; the 7 parts of `Table` came after that. That proves that the code of the descriptions is right. It doesn't prove the defaults, or that a name means what it seems.
 
-It reports what it leaves out, 42 things:
+It reports what it leaves out, 35 things:
 
-- **9 components.** `Chart` has no `new`, but one function per type of chart. The `new` of the state of `Questionnaire` returns a `Result`, and the schema has no way to handle an error. The 7 parts of `Table` are made by a macro of their own, `table_part!`.
+- **2 components.** `Chart` has no `new`, but one function per type of chart. The `new` of the state of `Questionnaire` returns a `Result`, and the schema has no way to handle an error.
 - **30 methods**, almost all because of the type of an argument: a time zone, a pair of numbers, a regular expression, closures that return a `bool` or a number. One of them is `disabled_tab` of `Tabs`: it adds to the same list as `tab`, and an item is written in only one way, so there are no disabled tabs.
 - **3 times the same event**, `InputEditsEvent`, which is a `struct`.
 

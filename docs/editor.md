@@ -35,7 +35,7 @@ The views are the JSON files of its `views` folder. The menu at the left of the 
 
 ## Catalogs
 
-The "Catalogs" tab has a card for each catalog of the project. A click on one opens the list of its components, with the ones that are already in the project first. The components that are around the view have a card of their own.
+The "Catalogs" tab has a card for each catalog of the project. A click on one opens the list of its components, with the ones that are already in the project first. The components that are around the view have a card of their own, and so do the ones written by hand in `src/components`, which need no catalog.
 
 - "Add catalog" offers gpui-catalog, or another one: `owner/repo` of GitHub, the address of a git repository, a website, or a folder from the one of the project. It is written in `gpui-registry.toml`. If it can't be read, the file stays as it was. Nothing else is copied yet.
 - "Install", at the end of a component, copies its code to `src` and adds the crates it needs to `Cargo.toml`. The project is not compiled.
@@ -43,7 +43,7 @@ The "Catalogs" tab has a card for each catalog of the project. A click on one op
 
 [gpui-registry](https://github.com/Flaviogonzalez/gpui-registry) does what changes the project, so it has to be installed: `cargo install gpui-registry`. `GPUI_REGISTRY` can say where it is. The catalogs are only asked when the tab is opened, because they can be in another computer.
 
-What a component can receive comes from the [reader](reader.md), which reads the code that is in the project, so a component that was changed there is described as it is now. It is read when the project is opened, and again when `gpui-registry.toml` or its lock change. A view only has the name of the component and what it gives it. Its panel has the texts, the options of a list and the ones that are yes or no, and names the rest. If the code stops having something the view uses, the view can still be opened and changed.
+What a component can receive comes from the [reader](reader.md), which reads the code that is in the project, so a component that was changed there is described as it is now. It is read when the project is opened, and again when that code changes, or `gpui-registry.toml` or its lock. So a color that is changed in the theme of the project is seen at once in the canvas. A view only has the name of the component and what it gives it. Its panel has the texts, the options of a list and the ones that are yes or no, and names the rest. If the code stops having something the view uses, the view can still be opened and changed.
 
 ## The canvas
 
@@ -136,12 +136,14 @@ The padlock of a `div`, in the layers, says whether something else can be put in
 - `Layout::calls` and `Place::calls` say which methods of GPUI to call. The Rust that is exported is written from the same list, so it can't be different from what is drawn.
 - Style methods are called by their name. GPUI lists the ones that take nothing. The ones that take a value are in `editor/src/style.rs`, and a test calls every method of the schema that takes a length.
 - A view is drawn at rest, with the default value of each property. So the rules for `hover`, `active` and `focus_visible` are not applied.
+- A component of a catalog is drawn by following its code with the values that the view gives it, as the [runner](runner.md) does. That is done in another thread, once for each set of values, and until it ends it is as it was before.
 - A text property without a default is shown as `{name}`, and a slot as a dashed box with its name.
 
 ## What it doesn't draw yet
 
-- Components of a catalog, which are only known by their code. There is a box with their name, and nothing can be put in them yet.
-- Values of the theme.
+- What is put in a component of a catalog. Nothing can be put in them yet, so a `Button` has no text.
+- Some of what those components have, such as the icons. The [runner](runner.md) says what and why, and the panel of the view names the components. When there is nothing to see in one, as in a `Popover` that is closed, there is a box with its name.
+- Values of the theme in the style of a view.
 
 What is described but can't be drawn, such as a style method that GPUI doesn't have, is written to the terminal and the rest is drawn.
 

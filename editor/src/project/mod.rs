@@ -1,6 +1,7 @@
 //! The user's project: a package of Cargo, with the views that are made in the editor, its code
 //! and the catalogs it takes components from. It knows nothing about the window.
 
+mod painter;
 mod registry;
 
 use std::collections::BTreeMap;
@@ -10,6 +11,7 @@ use std::{fs, io};
 
 use gpui_ve::{Component, Node};
 
+pub use painter::Painter;
 pub use registry::{Failure, Item, Source};
 
 /// Where the views are, in the project.
@@ -29,6 +31,8 @@ pub struct Shelf {
     pub installed: BTreeMap<String, String>,
     /// The components that are read from the code of the project.
     pub components: Vec<Component>,
+    /// What follows their code. There is none without components.
+    pub painter: Option<Painter>,
     /// The types of its own code that can say the states of a view, each one with its file, which
     /// is said from the folder of the project.
     pub states: Vec<(String, String)>,
@@ -99,7 +103,7 @@ impl Project {
     pub fn shelf(&self) -> Result<Shelf, String> {
         let sources = registry::sources(&self.root)?;
         let installed = registry::installed(&self.root)?;
-        let components = self
+        let (components, painter) = self
             .components(&installed)
             .map_err(|error| format!("The components can't be read: {error}"))?;
         Ok(Shelf {
@@ -107,15 +111,38 @@ impl Project {
             sources,
             installed,
             components,
+            painter,
         })
     }
 
-    /// When the files that say what it has of its catalogs changed.
-    pub fn stamp(&self) -> [Option<SystemTime>; 2] {
-        registry::FILES.map(|file| {
+    /// When the files that say what it has of its catalogs changed, and then the code of what it
+    /// has of them.
+    pub fn stamp(&self) -> [Option<SystemTime>; 3] {
+        let [catalogs, items] = registry::FILES.map(|file| {
             let file = fs::metadata(self.root.join(file)).ok()?;
             file.modified().ok()
-        })
+        });
+        [catalogs, items, self.code_stamp()]
+    }
+
+    /// The last change in the folders of its code that are modules.
+    fn code_stamp(&self) -> Option<SystemTime> {
+        let code = self.root.join("src");
+        let start = code.join(format!("{}.rs", registry::START.0));
+        let mut last = fs::metadata(start).and_then(|file| file.modified()).ok();
+        let entries = fs::read_dir(code).ok()?.flatten().map(|entry| entry.path());
+        let mut folders: Vec<_> = entries.filter(|it| it.join("mod.rs").is_file()).collect();
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let Ok(data) = entry.metadata() else { continue };
+                if data.is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    last = last.max(data.modified().ok());
+                }
+            }
+        }
+        last
     }
 
     /// What can't be read is left out: it can be half written, and the view can still ask for it.
@@ -153,26 +180,27 @@ impl Project {
         states
     }
 
-    /// The components that came from a catalog, as the code of the project has them now.
-    fn components(&self, installed: &BTreeMap<String, String>) -> io::Result<Vec<Component>> {
+    /// The components that came from a catalog or were written by hand next to them, as the code of
+    /// the project has them now.
+    fn components(
+        &self,
+        installed: &BTreeMap<String, String>,
+    ) -> io::Result<(Vec<Component>, Option<Painter>)> {
         let kinds = installed.keys().filter_map(|id| id.split_once('/'));
         let mut kinds: Vec<_> = kinds.map(|(kind, _)| kind).collect();
         kinds.dedup();
         kinds.retain(main_kind(&kinds.clone()));
-        let code = self.root.join("src");
-        let mut components: Vec<Component> = Vec::new();
-        for kind in kinds {
-            if !code.join(kind).join("mod.rs").is_file() {
-                continue;
-            }
-            let (read, _) = gpui_ve::read(&code, kind, &[])?;
-            for component in read {
-                if !components.iter().any(|it| it.name == component.name) {
-                    components.push(component);
-                }
-            }
+        if !kinds.contains(&registry::COMPONENTS) {
+            kinds.push(registry::COMPONENTS);
         }
-        Ok(components)
+        let code = self.root.join("src");
+        kinds.retain(|kind| code.join(kind).join("mod.rs").is_file());
+        if kinds.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+        let kinds = kinds.into_iter().map(str::to_owned).collect();
+        let (components, painter) = Painter::open(code, kinds)?;
+        Ok((components, Some(painter)))
     }
 
     /// Everything the catalogs of the project have. It can take a while, because they can be in

@@ -29,7 +29,7 @@ use gpui::{
 };
 use gpui_ve::{Absolute, Component, Place, Screen, Spot};
 
-use crate::document::{Document, Path, ViewState};
+use crate::document::{Document, Path, ViewState, Wanted};
 use crate::style::REM;
 use crate::{screen, theme};
 use drag::Press;
@@ -126,6 +126,11 @@ enum Gesture {
     /// Moving the canvas, from where the pointer was.
     Pan(Point<Pixels>),
 }
+
+/// Some components are drawn for the first time, and their code has to say what they look like.
+pub(crate) struct AskLooks(pub Vec<Wanted>);
+
+impl EventEmitter<AskLooks> for Canvas {}
 
 /// The text that was just selected is going to be written.
 pub(crate) struct WriteText;
@@ -463,7 +468,7 @@ impl Canvas {
     /// The view in its screen, or a component that is around it.
     fn component(
         &self,
-        components: &[Component],
+        document: &Document,
         shown: &Shown,
         lost: &[(Path, String)],
         look: Look,
@@ -489,7 +494,7 @@ impl Canvas {
             None => place.text_color(theme::text()),
         };
         place.children(draw::draw(
-            components,
+            document,
             shown,
             lost,
             &self.areas.on(shown.screen),
@@ -595,7 +600,11 @@ impl Render for Canvas {
                 for shown in shown(document) {
                     stage = stage
                         .child(self.title(&shown, look, cx))
-                        .child(self.component(document.components(), &shown, &lost, look));
+                        .child(self.component(document, &shown, &lost, look));
+                }
+                let wanted = document.catalogs().wanted();
+                if !wanted.is_empty() {
+                    cx.emit(AskLooks(wanted));
                 }
                 stage.child(self.marks(cx)).child(self.zoom_bar(look, cx))
             }

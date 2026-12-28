@@ -54,7 +54,7 @@ fn main() -> ExitCode {
 fn open(path: &Path) -> Result<Document, String> {
     let document = Document::open_any(path);
     let document = document.map_err(|error| format!("{}: {error}", path.display()))?;
-    for note in notes(document.components()) {
+    for note in notes(&document) {
         eprintln!("{}: {note}", path.display());
     }
     Ok(document)

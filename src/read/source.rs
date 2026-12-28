@@ -1,6 +1,7 @@
 //! The Rust files of a catalog and of the crates it uses, and where each name in them leads.
 //!
-//! It follows modules, `use`, re-exports and type aliases. It doesn't expand macros.
+//! It follows modules, `use`, re-exports and type aliases. The macros that
+//! are written in them are expanded.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,6 +13,8 @@ use syn::{
     Expr, GenericArgument, ImplItem, ImplItemFn, Item, ItemEnum, ItemImpl, ItemMod, Lit, Meta,
     PathArguments, Type, TypeParamBound, UseTree,
 };
+
+use super::macros::Macros;
 
 /// The path of a name, with its module: `components::button::Button`.
 pub type Name = Vec<String>;
@@ -96,6 +99,26 @@ impl Source {
         Ok(source)
     }
 
+    pub fn macros(&self) -> Macros {
+        let mut macros = Macros::default();
+        for (name, module) in &self.modules {
+            for item in &module.items {
+                if let Item::Macro(item) = item {
+                    macros.add(name, item);
+                }
+            }
+        }
+        macros
+    }
+
+    /// Changes the macros of the catalog that are in its modules for what they make.
+    pub fn expand(&mut self) {
+        let macros = self.macros();
+        for (name, module) in &mut self.modules {
+            module.items = macros.items(name, std::mem::take(&mut module.items));
+        }
+    }
+
     /// Reads another crate, from the file that is its root.
     pub fn add_crate(&mut self, name: &str, root: &Path) -> io::Result<()> {
         self.crates.insert(name.to_owned());
@@ -115,7 +138,7 @@ impl Source {
         self.crate_of(name).is_empty()
     }
 
-    fn add_file(&mut self, name: Name, file: &Path) -> io::Result<()> {
+    pub fn add_file(&mut self, name: Name, file: &Path) -> io::Result<()> {
         let text = fs::read_to_string(file)?;
         let parsed = syn::parse_file(&text)
             .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))?;
@@ -266,7 +289,7 @@ impl Source {
     }
 
     /// What a type is called without its aliases, and the arguments the alias gives it.
-    fn behind_alias(&self, name: Name) -> (Name, Option<Type>) {
+    pub fn behind_alias(&self, name: Name) -> (Name, Option<Type>) {
         let alias = self.item(&name, |item| match item {
             Item::Type(alias) if alias.ident == name.last()? => Some(&*alias.ty),
             _ => None,
@@ -436,6 +459,9 @@ impl Module {
             Item::Enum(item) => item.ident == name,
             Item::Type(item) => item.ident == name,
             Item::Trait(item) => item.ident == name,
+            Item::Fn(item) => item.sig.ident == name,
+            Item::Const(item) => item.ident == name,
+            Item::Static(item) => item.ident == name,
             _ => false,
         })
     }

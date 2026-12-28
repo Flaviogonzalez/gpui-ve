@@ -14,6 +14,8 @@ pub(super) const COMPONENTS: &str = "components";
 
 const CONFIG: &str = "gpui-registry.toml";
 const LOCK: &str = "gpui-registry.lock";
+/// The module that `gpui-registry` writes, and its function that prepares what is installed.
+pub(super) const START: (&str, &str) = ("registry", "crate::registry::init");
 pub(super) const FILES: [&str; 2] = [CONFIG, LOCK];
 const PROGRAM: &str = "gpui-registry";
 

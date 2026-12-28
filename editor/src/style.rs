@@ -159,6 +159,20 @@ pub(crate) fn resolve(node: &Node) -> StyleRefinement {
     call_all(StyleRefinement::default(), methods)
 }
 
+/// Whether something of it is seen without anything inside.
+pub(crate) fn is_seen(style: &StyleRefinement) -> bool {
+    let has_color = |color: Option<Hsla>| color.is_some_and(|color| !color.is_transparent());
+    let border = &style.border_widths;
+    let sides = [&border.top, &border.right, &border.bottom, &border.left];
+    let has_border = sides
+        .into_iter()
+        .flatten()
+        .any(|side| side.to_pixels(px(REM)) > px(0.));
+    let background = style.background.as_ref().and_then(|fill| fill.color());
+    background.is_some_and(|color| !color.is_transparent())
+        || has_border && has_color(style.border_color)
+}
+
 /// Gives a node a style, in place of what it said before about the same.
 pub(crate) fn set(node: &mut Node, (name, value): Set) {
     split(node);

@@ -6,7 +6,7 @@ use gpui_ve::{
     Spot, Type,
 };
 
-use super::{Document, Path, free_name, keep_size, put};
+use super::{Document, Installed, Path, free_name, keep_size, put};
 use crate::data;
 use crate::property::Property;
 
@@ -24,7 +24,16 @@ impl Document {
     }
 
     pub fn set_installed(&mut self, components: Vec<Component>) {
-        self.installed = components;
+        self.installed.set(components);
+    }
+
+    /// All that the project has of its catalogs.
+    pub(crate) fn catalogs(&self) -> &Installed {
+        &self.installed
+    }
+
+    pub(crate) fn catalogs_mut(&mut self) -> &mut Installed {
+        &mut self.installed
     }
 
     /// The component of the project that a node uses, if it is not one of the view.
@@ -32,8 +41,7 @@ impl Document {
         if self.original(node).is_some() {
             return None;
         }
-        let mut installed = self.installed.iter();
-        installed.find(|component| component.name == node.element)
+        self.installed.find(&node.element)
     }
 
     /// Puts a component of the project in the selected `div`, or in the nearest one that takes it.
@@ -42,11 +50,7 @@ impl Document {
         if self.catalog.component(name).is_some() {
             return Err(format!("There is already a {name} in this view"));
         }
-        if !self
-            .installed
-            .iter()
-            .any(|component| component.name == name)
-        {
+        if self.installed.find(name).is_none() {
             return Err(format!("There is no {name} in the project"));
         }
         let selected = self.selected().unwrap_or(&[0]);

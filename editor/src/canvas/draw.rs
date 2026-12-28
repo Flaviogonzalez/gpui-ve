@@ -1,6 +1,6 @@
 //! Turns the body of a component into elements of GPUI.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use gpui::{AnyElement, Axis, Div, IntoElement, ParentElement, SharedString, Styled, div, px, rgb};
 use gpui_ve::{Component, Condition, Content, Grid, Input, Kind, Layout, Node, Place, StyleValue};
@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::Shown;
 use super::track::Areas;
-use crate::document::Path;
+use crate::document::{Document, Given, Installed, Path};
 use crate::{style, theme};
 
 /// What could not be drawn as it is described.
@@ -17,7 +17,7 @@ pub type Notes = BTreeSet<String>;
 /// A component at rest, with the default value of each property. While the button of the mouse is
 /// down it also finds out what is needed to know where a node can be dropped.
 pub(super) fn draw(
-    components: &[Component],
+    document: &Document,
     shown: &Shown,
     lost: &[(Path, String)],
     areas: &Areas,
@@ -27,9 +27,10 @@ pub(super) fn draw(
 ) -> Option<AnyElement> {
     let component = shown.component;
     let mut drawing = Drawing {
-        components,
+        components: document.components(),
+        installed: document.catalogs(),
         component,
-        given: BTreeMap::new(),
+        given: Given::new(),
         state: shown.state.map(|state| &state.name[..]),
         lost,
         is_ghost: false,
@@ -44,19 +45,21 @@ pub(super) fn draw(
     Some(drawing.node(body, &[shown.root]))
 }
 
-pub fn notes(components: &[Component]) -> Notes {
+pub fn notes(document: &Document) -> Notes {
+    let components = document.components();
     let mut notes = Notes::new();
     for component in components {
-        notes.extend(notes_of(component, components));
+        notes.extend(notes_of(component, components, document.catalogs()));
     }
     notes
 }
 
-fn notes_of(component: &Component, components: &[Component]) -> Notes {
+fn notes_of(component: &Component, components: &[Component], installed: &Installed) -> Notes {
     let mut drawing = Drawing {
         components,
+        installed,
         component,
-        given: BTreeMap::new(),
+        given: Given::new(),
         // All of them.
         state: None,
         lost: &[],
@@ -76,10 +79,11 @@ fn notes_of(component: &Component, components: &[Component]) -> Notes {
 
 struct Drawing<'a> {
     components: &'a [Component],
+    installed: &'a Installed,
     /// The one that has what is being drawn.
     component: &'a Component,
     /// What its properties receive, when it is a copy.
-    given: BTreeMap<&'a str, Value>,
+    given: Given,
     state: Option<&'a str>,
     /// The data that is not there, with what uses it.
     lost: &'a [(Path, String)],
@@ -117,15 +121,7 @@ impl<'a> Drawing<'a> {
             let note = format!("what is put in `{}` is not drawn", node.element);
             self.notes.insert(note);
         }
-        let given = node.properties.iter().filter_map(|(name, input)| {
-            let value = match input {
-                Input::Literal(value) => value,
-                Input::Property(from) => self.value(from)?,
-                Input::Handler(_) => return None,
-            };
-            Some((name.as_str(), value.clone()))
-        });
-        let given = given.collect();
+        let given = self.given(node);
         let given = std::mem::replace(&mut self.given, given);
         let owner = std::mem::replace(&mut self.component, component);
         let state = self.state.take();
@@ -138,11 +134,36 @@ impl<'a> Drawing<'a> {
         element
     }
 
+    /// What a copy gives to the component.
+    fn given(&self, node: &Node) -> Given {
+        let given = node.properties.iter().filter_map(|(name, input)| {
+            let value = match input {
+                Input::Literal(value) => value,
+                Input::Property(from) => self.value(from)?,
+                Input::Handler(_) => return None,
+            };
+            Some((name.clone(), value.clone()))
+        });
+        given.collect()
+    }
+
     /// Not scaled yet.
     fn element(&mut self, node: &'a Node, path: &[usize]) -> Div {
         let is_div = node.element == "div";
         let mut components = self.components.iter();
         let used = components.find(|component| component.name == node.element);
+        let used = match used {
+            Some(used) => Some(used),
+            None if is_div => None,
+            None => {
+                let look = self.installed.look(&node.element, &self.given(node));
+                if look.is_some_and(|look| !look.is_whole && look.component.body.is_some()) {
+                    let note = format!("some of what `{}` has is not drawn", node.element);
+                    self.notes.insert(note);
+                }
+                look.map(|look| &look.component)
+            }
+        };
         let used = used.and_then(|used| Some((used, used.body.as_ref()?)));
         let mut element = if is_div {
             div()

@@ -1,6 +1,7 @@
 //! What is being edited. It doesn't know how it is shown.
 
 mod copies;
+mod installed;
 mod states;
 
 use std::path::{Path as FilePath, PathBuf};
@@ -13,6 +14,7 @@ use crate::property::Property;
 use copies::{component, copy, forget_texts};
 use states::{Code, settle};
 
+pub(crate) use installed::{Given, Installed, Wanted};
 pub use states::ViewState;
 
 /// Which component of the file, and then the position in each of the containers of its body. The
@@ -24,7 +26,7 @@ pub struct Document {
     /// The view is the first component. The others are around it in the canvas.
     catalog: Catalog,
     /// The components of the project that come from a catalog. They are not in the file.
-    installed: Vec<Component>,
+    installed: Installed,
     file: Option<PathBuf>,
     /// As it is in its file.
     saved: String,
@@ -56,7 +58,7 @@ impl Document {
         let mut document = Self {
             saved: written(&catalog),
             catalog,
-            installed: Vec::new(),
+            installed: Installed::default(),
             file: None,
             is_changed: false,
             code: Code::default(),
@@ -345,8 +347,8 @@ impl Document {
             return true;
         }
         // The code of the project can change, so what was already wrong doesn't stop the rest.
-        let known = self.catalog.check_with(&self.installed);
-        let problems = catalog.check_with(&self.installed);
+        let known = self.catalog.check_with(self.installed.components());
+        let problems = catalog.check_with(self.installed.components());
         if problems.iter().any(|problem| !known.contains(problem)) {
             return false;
         }

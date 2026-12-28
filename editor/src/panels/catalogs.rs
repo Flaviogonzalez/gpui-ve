@@ -37,6 +37,7 @@ pub(super) fn catalogs(editor: &Editor, cx: &Context<Editor>) -> Vec<Div> {
         if catalogs.is_reading {
             sections.push(hint("Reading the project…"));
         } else {
+            sections.extend(of_project(&[], editor, cx));
             sections.push(empty(
                 "No catalogs",
                 "A catalog has components that are ready to use. Their code is copied to your \
@@ -52,17 +53,20 @@ pub(super) fn catalogs(editor: &Editor, cx: &Context<Editor>) -> Vec<Div> {
         sections.push(card);
         seen.extend(ids);
     }
-    // One that is in a file with another name.
-    let others = shelf.components.iter();
-    let others = others.filter(|it| !item_of(it).is_some_and(|id| owner(&seen, &id).is_some()));
-    let others: Vec<_> = others.map(|it| use_row(&it.name, "", 0, cx)).collect();
-    if !others.is_empty() {
-        let detail = count(others.len(), "component");
-        sections.push(card("In the project", &detail, Some(others), editor, cx));
-    }
+    sections.extend(of_project(&seen, editor, cx));
     let add = act("Add catalog", Editor::ask_catalog, cx);
     sections.push(div().flex_none().flex().child(add));
     sections
+}
+
+/// The components of the project that are not of the items that were seen: the ones written by hand,
+/// or in a file with another name.
+fn of_project(seen: &[&str], editor: &Editor, cx: &Context<Editor>) -> Option<Div> {
+    let others = editor.catalogs().shelf.components.iter();
+    let others = others.filter(|it| !item_of(it).is_some_and(|id| owner(seen, &id).is_some()));
+    let rows: Vec<_> = others.map(|it| use_row(&it.name, "", 0, cx)).collect();
+    let detail = count(rows.len(), "component");
+    (!rows.is_empty()).then(|| card("In the project", &detail, Some(rows), editor, cx))
 }
 
 /// The components that are around the view.

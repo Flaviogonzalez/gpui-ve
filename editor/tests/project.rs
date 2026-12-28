@@ -191,6 +191,110 @@ fn a_component_of_the_project_is_used_and_changed(cx: &mut TestAppContext) {
     assert_eq!(to_value(&saved.component().body).unwrap(), body);
 }
 
+/// The code of the component says it, with what the application keeps when it starts.
+#[gpui::test]
+fn a_component_of_the_project_looks_as_its_code_says(cx: &mut TestAppContext) {
+    let folder = project("look");
+    let code = |height: u32| {
+        format!(
+            r"
+            use gpui::*;
+            #[derive(Default)]
+            pub struct Unit(pub Pixels);
+            impl Global for Unit {{}}
+            #[derive(Clone, Copy, Default)]
+            pub enum TagSize {{ #[default] Small, Large }}
+            #[derive(IntoElement)]
+            pub struct Tag {{ size: TagSize }}
+            impl Tag {{
+                pub fn new() -> Self {{ Self {{ size: TagSize::default() }} }}
+                pub fn size(mut self, size: TagSize) -> Self {{ self.size = size; self }}
+            }}
+            impl RenderOnce for Tag {{
+                fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {{
+                    let unit = cx.global::<Unit>().0;
+                    let tag = div().h(px({height}.)).bg(rgb(0xff0000)).tab_index(0);
+                    match self.size {{
+                        TagSize::Small => tag.w(unit * 2.),
+                        TagSize::Large => tag.w(unit * 5.),
+                    }}
+                }}
+            }}"
+        )
+    };
+    let start = "pub fn init(cx: &mut gpui::App) {
+        cx.set_global(crate::components::tag::Unit(gpui::px(20.)));
+    }";
+    let tag = json!({ "node": { "element": "Tag", "place": { "absolute": {} } } });
+    let body = json!({ "element": "div", "slots": { "children": [tag] } });
+    let view = json!({ "name": "Home", "properties": [], "body": body });
+    folder
+        .write("src/registry.rs", start)
+        .write("src/components/tag.rs", &code(30))
+        .write("views/home.json", &view.to_string());
+    let (editor, cx) = open(&folder.0, cx);
+    let size = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| {
+            let canvas = editor.canvas().read(cx);
+            let area = canvas.area(&[0, 0], cx).expect("it is drawn");
+            let zoom = canvas.look().expect("it was drawn").zoom;
+            let side = |side: gpui::Pixels| (f32::from(side) / zoom).round();
+            [side(area.bounds.size.width), side(area.bounds.size.height)]
+        })
+    };
+    assert_eq!(size(cx), [40., 30.]);
+
+    let document = editor.read_with(cx, |editor, _| editor.document().clone());
+    document.update(cx, |document, cx| {
+        document.select(Some(vec![0, 0]));
+        assert!(document.edit(|component, _| {
+            let large = Input::Literal("large".into());
+            let tag = component.node_mut(&[0])?;
+            tag.properties.insert("size".into(), large);
+            Some(())
+        }));
+        cx.notify();
+    });
+    assert_eq!(size(cx), [100., 30.]);
+
+    // Someone changes it in another program.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    folder.write("src/components/tag.rs", &code(50));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    assert_eq!(size(cx), [100., 50.]);
+}
+
+/// Nothing says where it came from, because nobody else made it.
+#[gpui::test]
+fn a_component_written_by_hand_needs_no_catalog(cx: &mut TestAppContext) {
+    let folder = Folder::new("own");
+    let code = "
+        use gpui::*;
+        #[derive(IntoElement)]
+        pub struct Mine;
+        impl Mine { pub fn new() -> Self { Self } }
+        impl RenderOnce for Mine {
+            fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+                div().size(px(20.)).bg(red())
+            }
+        }";
+    folder
+        .write("Cargo.toml", PACKAGE)
+        .write("src/components/mod.rs", "pub mod mine;")
+        .write("src/components/mine.rs", code);
+    let (editor, cx) = open(&folder.0, cx);
+    click("Catalogs tab", cx);
+    click("In the project card", cx);
+    click("Add Mine", cx);
+    let document = editor.read_with(cx, |editor, _| editor.document().clone());
+    document.read_with(cx, |document, _| {
+        assert_eq!(document.selected_node().unwrap().element, "Mine");
+        assert!(gpui_ve_editor::notes(document).is_empty());
+    });
+}
+
 #[gpui::test]
 fn a_component_that_is_gone_doesn_t_stop_the_rest(cx: &mut TestAppContext) {
     let folder = project("gone");
