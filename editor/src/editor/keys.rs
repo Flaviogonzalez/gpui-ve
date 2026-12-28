@@ -3,7 +3,7 @@
 use gpui::{Context, KeyDownEvent};
 
 use super::Editor;
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Tool};
 use crate::document::Document;
 use crate::property::{Property, step};
 
@@ -13,6 +13,19 @@ pub(super) struct Writing {
     text: String,
     /// Nothing was typed yet, so the first key replaces all.
     is_whole: bool,
+}
+
+/// The letter of each tool, and the one that goes back to selecting.
+fn tool(event: &KeyDownEvent) -> Option<Option<Tool>> {
+    if event.keystroke.modifiers.modified() {
+        return None;
+    }
+    match event.keystroke.key.as_str() {
+        "v" => Some(None),
+        "f" => Some(Some(Tool::Frame)),
+        "t" => Some(Some(Tool::Text)),
+        _ => None,
+    }
 }
 
 impl Editor {
@@ -59,6 +72,9 @@ impl Editor {
                 "z" if modifiers.shift => self.redo(cx),
                 "z" => self.undo(cx),
                 "y" => self.redo(cx),
+                "d" => self.update(cx, |document| {
+                    document.duplicate();
+                }),
                 "0" => self.canvas.update(cx, Canvas::real_size),
                 "1" => self.canvas.update(cx, Canvas::fit),
                 "=" | "+" => self
@@ -73,6 +89,12 @@ impl Editor {
             }
         } else if self.writing.is_some() {
             self.key_in_field(event, cx);
+        } else if matches!(keystroke.key.as_str(), "delete" | "backspace") {
+            self.update(cx, |document| {
+                document.delete();
+            });
+        } else if let Some(tool) = tool(event) {
+            self.use_tool(tool, cx);
         } else if keystroke.key == "escape" {
             cx.notify();
             if self.list.take().is_none() && !self.canvas.update(cx, |canvas, cx| canvas.cancel(cx))
@@ -97,7 +119,7 @@ impl Editor {
                 writing.text.pop();
                 writing.is_whole = false;
             }
-            key @ ("up" | "down") if writing.property != Property::Text => {
+            key @ ("up" | "down") if !writing.property.is_text() => {
                 let by = if keystroke.modifiers.shift { 10. } else { 1. };
                 let by = if key == "up" { by } else { -by };
                 if let Some(text) = step(&writing.text, by) {
@@ -121,8 +143,10 @@ impl Editor {
     /// What a field says may not be what was asked for, if it was not a value for it.
     fn reread(&mut self, cx: &mut Context<Self>) {
         let document = self.document.read(cx);
-        if let (Some(writing), Some(path)) = (&mut self.writing, document.selected()) {
-            let text = writing.property.read(document.component(), path);
+        if let (Some(writing), Some((component, path))) =
+            (&mut self.writing, document.selected_in())
+        {
+            let text = writing.property.read(component, path);
             writing.text = text.unwrap_or_default();
         }
     }

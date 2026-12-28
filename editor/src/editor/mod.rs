@@ -9,7 +9,7 @@ use gpui::{
 };
 use gpui_ve::{Component, Place};
 
-use crate::canvas::{Canvas, WriteText};
+use crate::canvas::{Canvas, Tool, WriteText};
 use crate::document::Document;
 use crate::panels::{inspector, toolbar, tree};
 use crate::property::Property;
@@ -42,8 +42,8 @@ impl Editor {
         .detach();
         cx.subscribe(&canvas, |editor, _, _: &WriteText, cx| {
             let document = editor.document.read(cx);
-            let path = document.selected().unwrap_or_default();
-            if let Some(text) = Property::Text.read(document.component(), path) {
+            let text = document.selected_in();
+            if let Some(text) = text.and_then(|(it, path)| Property::Text.read(it, path)) {
                 editor.write(Property::Text, text, cx);
             }
         })
@@ -100,6 +100,11 @@ impl Editor {
 
     pub(crate) fn redo(&mut self, cx: &mut Context<Self>) {
         self.update(cx, Document::redo);
+    }
+
+    pub(crate) fn use_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+        self.canvas
+            .update(cx, |canvas, cx| canvas.use_tool(tool, cx));
     }
 
     fn update(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Document)) {

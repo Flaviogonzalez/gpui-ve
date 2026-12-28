@@ -26,7 +26,7 @@ Each property is one of five kinds, and the editor has one way to edit each:
 
 A `value` is an `id`, `text`, `bool`, `integer`, `number`, `length`, `duration`, `color`, a `choice` of a closed list, or a `list`.
 
-A length keeps its unit: `{ "px": 200 }`, `{ "rem": 1.5 }`, `{ "relative": 0.5 }` (half of the container) or `"auto"`. The type says which ones fit, as GPUI does: a property that takes `Pixels` is `{ "length": ["px"] }`, and one that takes `Length` accepts the four. A duration is `{ "ms": 300 }`, and a color is `"#rrggbb"`, or `"#rrggbbaa"` with its opacity.
+A length keeps its unit: `{ "px": 200 }`, `{ "rem": 1.5 }`, `{ "relative": 0.5 }` (half of the container) or `"auto"`. The type says which ones fit, as GPUI does: a property that takes `Pixels` is `{ "length": ["px"] }`, and one that takes `Length` accepts the four. A duration is `{ "ms": 300 }`, and a color is `"#rrggbb"`, or `"#rrggbbaa"` with its opacity. In a style, the font is a text: `{ "font_family": { "text": "Inter" } }`.
 
 An item of a list is described like a component, with its own properties, but it only has values and slots. So the label of a tab can be any element. A property of type `nested` is a list of more items like the one it is in, to any depth, as in a tree:
 
@@ -42,7 +42,7 @@ A list of plain values, such as colors, has items with one property, `value`.
 
 `commands` are what a handler can ask of the component, such as `open`.
 
-A view made in the editor also has `screen`, the size in pixels of the window it is made for: `{"width": 1280, "height": 800}`. It is only for the editor, and the Rust of the view doesn't have it.
+A view made in the editor also has `screen`, the size in pixels of the window it is made for: `{"width": 1280, "height": 800}`. It is only for the editor, and the Rust of the view doesn't have it. A component that is around the view in the canvas has `at`, its distance from the corner of the screen: `{"x": 1400, "y": 200}`.
 
 The contract does not try to make the `Button` of two catalogs the same. What they share is the kinds, so a catalog keeps everything that is its own.
 

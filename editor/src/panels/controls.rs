@@ -9,7 +9,7 @@ use gpui::{
 use gpui_ve::{Color, Component};
 
 use crate::editor::Editor;
-use crate::property::Property;
+use crate::property::{Property, parse_color};
 use crate::theme;
 
 type Change = Rc<dyn Fn(&mut Component, &[usize]) -> Option<()>>;
@@ -140,11 +140,10 @@ pub(super) fn field(
     editor: &Editor,
     cx: &Context<Editor>,
 ) -> impl IntoElement + use<> {
-    let document = editor.document().read(cx);
-    let path = document.selected().unwrap_or_default();
-    let value = property.read(document.component(), path);
+    let selected = editor.document().read(cx).selected_in();
+    let value = selected.and_then(|(component, path)| property.read(component, path));
     let swatch = value.as_deref().filter(|_| property.is_color());
-    let swatch = swatch.and_then(Color::parse).map(|color| {
+    let swatch = swatch.and_then(parse_color).map(|color: Color| {
         div()
             .size(px(18.))
             .flex_none()

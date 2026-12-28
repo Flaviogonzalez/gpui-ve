@@ -6,7 +6,7 @@ use gpui::{
     AppContext, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size,
 };
 use gpui_ve::{Catalog, Component, Content, Node};
-use gpui_ve_editor::{Canvas, Document, Look};
+use gpui_ve_editor::{Canvas, Document, Look, Tool};
 use serde_json::{Value, from_value, json};
 
 /// A box with this in it. Its size is its name.
@@ -239,7 +239,7 @@ fn in_a_grid_it_takes_a_free_cell(cx: &mut TestAppContext) {
     );
     after(&view, cx);
     // It lands where the guide said.
-    let area = view.1.read_with(cx, |view, _| view.area(&[0])).unwrap();
+    let area = view.1.read_with(cx, |view, _| view.area(&[0, 0])).unwrap();
     assert_eq!(area.bounds.origin, point(px(200.), px(0.)));
 }
 
@@ -293,7 +293,7 @@ fn what_is_absolute_moves_freely_from_the_same_sides(cx: &mut TestAppContext) {
     let (view, cx) = open(&root, cx);
     let before = view
         .1
-        .read_with(cx, |view, _| view.area(&[0]))
+        .read_with(cx, |view, _| view.area(&[0, 0]))
         .unwrap()
         .bounds;
     hold((260., 30.), (240., 60.), cx);
@@ -305,7 +305,7 @@ fn what_is_absolute_moves_freely_from_the_same_sides(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let bounds = view
         .1
-        .read_with(cx, |view, _| view.area(&[0]))
+        .read_with(cx, |view, _| view.area(&[0, 0]))
         .unwrap()
         .bounds;
     assert_eq!(bounds.origin - before.origin, point(px(-20.), px(30.)));
@@ -322,7 +322,7 @@ fn a_container_covered_by_its_child_moves_when_it_is_selected(cx: &mut TestAppCo
     drop_at((250., 20.), cx);
     assert_eq!(after(&view, cx), "300(50 100(100))");
     let selected = view.0.read_with(cx, |d, _| d.selected().unwrap().to_vec());
-    assert_eq!(selected, [1]);
+    assert_eq!(selected, [0, 1]);
 }
 
 #[gpui::test]
@@ -331,7 +331,7 @@ fn a_text_moves_when_it_is_selected(cx: &mut TestAppContext) {
     let root = container(300, 200, Value::Null, &children);
     let (view, cx) = open(&root, cx);
     view.0.update(cx, |document, cx| {
-        document.select(Some(vec![0]));
+        document.select(Some(vec![0, 0]));
         cx.notify();
     });
     cx.run_until_parked();
@@ -340,7 +340,7 @@ fn a_text_moves_when_it_is_selected(cx: &mut TestAppContext) {
     assert_eq!(after(&view, cx), "300(50 51 text)");
     assert_eq!(
         view.0.read_with(cx, |d, _| d.selected().unwrap().to_vec()),
-        [2]
+        [0, 2]
     );
 }
 
@@ -361,4 +361,139 @@ fn from_farther_the_sides_are_still_of_the_view(cx: &mut TestAppContext) {
         place(&view, &[0], cx),
         json!({ "absolute": { "top": { "px": 30 }, "left": { "px": 70 } } })
     );
+}
+
+fn names(view: &View, cx: &mut VisualTestContext) -> Vec<String> {
+    view.0.read_with(cx, |document, _| {
+        let components = document.components().iter();
+        components.map(|component| component.name.clone()).collect()
+    })
+}
+
+/// The width of the screen is the default one, 1280, so from a zoom of a half there is canvas at
+/// its right.
+fn from_farther<'a>(root: &Value, cx: &'a mut TestAppContext) -> (View, &'a mut VisualTestContext) {
+    let (view, cx) = open(root, cx);
+    let look = Look {
+        corner: point(px(0.), px(0.)),
+        zoom: 0.5,
+    };
+    view.1.update(cx, |canvas, cx| canvas.look_from(look, cx));
+    cx.run_until_parked();
+    (view, cx)
+}
+
+#[gpui::test]
+fn a_node_goes_out_to_the_canvas_and_comes_back(cx: &mut TestAppContext) {
+    let root = container(
+        300,
+        100,
+        json!({ "flex": {} }),
+        &[plain(50, 40), plain(51, 40)],
+    );
+    let (view, cx) = from_farther(&root, cx);
+    hold((10., 10.), (710., 110.), cx);
+    assert_eq!(guide(&view, cx), Some(([700., 100., 25., 20.], false)));
+    drop_at((710., 110.), cx);
+    assert_eq!(after(&view, cx), "300(51)");
+    assert_eq!(names(&view, cx), ["View", "Frame"]);
+    view.0.read_with(cx, |document, _| {
+        let at = document.components()[1].at.unwrap();
+        assert_eq!((at.x, at.y), (1400, 200));
+        assert_eq!(document.selected(), Some(&[1][..]));
+    });
+    cx.run_until_parked();
+    let area = view.1.read_with(cx, |view, _| view.area(&[1])).unwrap();
+    assert_eq!(area.bounds.origin, point(px(700.), px(100.)));
+
+    // To another place of the canvas, and then before the other one.
+    hold((710., 110.), (720., 210.), cx);
+    drop_at((720., 210.), cx);
+    let at = view.0.read_with(cx, |d, _| d.components()[1].at.unwrap());
+    assert_eq!((at.x, at.y), (1420, 400));
+    cx.run_until_parked();
+    hold((720., 210.), (2., 10.), cx);
+    drop_at((2., 10.), cx);
+    assert_eq!(after(&view, cx), "300(50 51)");
+    assert_eq!(names(&view, cx), ["View"]);
+}
+
+#[gpui::test]
+fn a_node_goes_from_one_component_to_another(cx: &mut TestAppContext) {
+    let root = container(
+        300,
+        100,
+        json!({ "flex": {} }),
+        &[plain(200, 80), plain(51, 40)],
+    );
+    let (view, cx) = from_farther(&root, cx);
+    for (from, to) in [((10., 10.), (680., 110.)), ((10., 10.), (720., 120.))] {
+        hold(from, to, cx);
+        drop_at(to, cx);
+        cx.run_until_parked();
+    }
+    assert_eq!(after(&view, cx), "300");
+    assert_eq!(names(&view, cx), ["View", "Frame"]);
+    let other = view.0.read_with(cx, |document, _| {
+        tree(document.components()[1].node(&[]).unwrap())
+    });
+    assert_eq!(other, "200(51)");
+}
+
+#[gpui::test]
+fn a_frame_is_drawn_in_a_container_or_in_the_canvas(cx: &mut TestAppContext) {
+    let root = container(
+        300,
+        100,
+        json!({ "flex": {} }),
+        &[plain(50, 40), plain(51, 40)],
+    );
+    let (view, cx) = from_farther(&root, cx);
+    let draw = |from, to, cx: &mut VisualTestContext| {
+        view.1
+            .update(cx, |canvas, cx| canvas.use_tool(Some(Tool::Frame), cx));
+        hold(from, to, cx);
+        drop_at(to, cx);
+        cx.run_until_parked();
+    };
+    draw((100., 10.), (120., 30.), cx);
+    draw((700., 100.), (760., 130.), cx);
+    draw((720., 200.), (720., 200.), cx);
+    let json = |path: &[usize], cx: &mut VisualTestContext| {
+        view.0.read_with(cx, |document, _| {
+            serde_json::to_value(&document.node(path).unwrap().style[0].apply).unwrap()
+        })
+    };
+    assert_eq!(names(&view, cx), ["View", "Frame", "Frame2"]);
+    let size = |width, height| json!([{ "w": { "px": width } }, { "h": { "px": height } }, { "bg": "#d4d4d8" }]);
+    assert_eq!(json(&[0, 2], cx), size(40, 40));
+    assert_eq!(json(&[1], cx), size(120, 60));
+    assert_eq!(json(&[2], cx), size(100, 100));
+    assert_eq!(view.1.read_with(cx, |canvas, _| canvas.tool()), None);
+}
+
+#[gpui::test]
+fn the_sides_of_what_is_selected_change_its_size(cx: &mut TestAppContext) {
+    let root = container(
+        300,
+        100,
+        json!({ "flex": {} }),
+        &[plain(50, 40), plain(51, 40)],
+    );
+    let (view, cx) = from_farther(&root, cx);
+    cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
+    cx.run_until_parked();
+    // Its corner is at 25, 20.
+    hold((26., 21.), (36., 31.), cx);
+    assert_eq!(guide(&view, cx), None);
+    drop_at((36., 31.), cx);
+    cx.run_until_parked();
+    let area = view.1.read_with(cx, |view, _| view.area(&[0, 0])).unwrap();
+    assert_eq!(area.bounds.size, size(px(35.), px(30.)));
+    // Only the right one.
+    hold((36., 10.), (46., 25.), cx);
+    drop_at((46., 25.), cx);
+    cx.run_until_parked();
+    let area = view.1.read_with(cx, |view, _| view.area(&[0, 0])).unwrap();
+    assert_eq!(area.bounds.size, size(px(45.), px(30.)));
 }

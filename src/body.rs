@@ -93,8 +93,16 @@ pub enum StyleValue {
     Number(#[serde(serialize_with = "crate::measure::number")] f64),
     Length(Length),
     Theme(Theme),
+    Text(Text),
     /// A color, such as `#ffffff`.
     Color(String),
+}
+
+/// For what is a name, such as the font: `{"text": "Inter"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Text {
+    pub text: String,
 }
 
 /// A value of the theme, by its name in [`Catalog::theme`](crate::Catalog::theme).

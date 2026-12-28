@@ -2,7 +2,8 @@
 
 use gpui::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, IntoElement, ParentElement, Pixels, Rgba,
-    SharedString, Styled, Window, canvas, div, fill, point, px, quad, transparent_black, white,
+    SharedString, Styled, Window, canvas, div, fill, point, px, quad, size, transparent_black,
+    white,
 };
 use gpui_ve::{Direction, Layout};
 
@@ -31,34 +32,36 @@ pub(super) struct Marks {
     selected: Option<(Path, SharedString)>,
     container: Option<(Path, SharedString)>,
     guide: Option<Guide>,
+    /// The selected node can be made bigger from its sides.
+    has_handles: bool,
 }
 
 impl Marks {
     pub fn new(document: &Document, container: Option<&[usize]>, guide: Option<Guide>) -> Self {
-        let component = document.component();
         let selected = document.selected().map(|path| {
-            let label = match component.node(path) {
-                // The screen already has its name over it.
-                Some(_) if path.is_empty() => "".into(),
+            let label = match document.node(path) {
+                // A component already has its name over it.
+                Some(_) if path.len() == 1 => "".into(),
                 Some(node) => node.element.clone().into(),
                 None => "text".into(),
             };
             (path.to_vec(), label)
         });
         let container = container.and_then(|path| {
-            let node = component.node(path)?;
+            let node = document.node(path)?;
             Some((path.to_vec(), describe(node.layout.as_ref()).into()))
         });
         Self {
             selected,
             container,
             guide,
+            has_handles: can_resize(document),
         }
     }
 
     /// It goes after the view, because it needs to know where the nodes are in this frame.
     pub fn over(self, areas: Areas) -> impl IntoElement {
-        let guide = self.guide;
+        let (guide, has_handles) = (self.guide, self.has_handles);
         canvas(
             move |bounds, window, cx| {
                 [(self.container, false), (self.selected, true)].map(|(marked, is_selected)| {
@@ -68,8 +71,18 @@ impl Marks {
                 })
             },
             move |_, marks, window, cx| {
+                let selected = marks[1].as_ref().map(|mark| mark.bounds);
                 for mark in marks.into_iter().flatten() {
                     mark.paint(window, cx);
+                }
+                for bounds in selected
+                    .filter(|_| has_handles)
+                    .into_iter()
+                    .flat_map(handles)
+                {
+                    let blue = theme::selected();
+                    let solid = BorderStyle::Solid;
+                    window.paint_quad(quad(bounds, px(1.), white(), px(1.), blue, solid));
                 }
                 if let Some(guide) = guide {
                     let alpha = if guide.is_line { 1. } else { 0.25 };
@@ -83,6 +96,18 @@ impl Marks {
         .left_0()
         .size_full()
     }
+}
+
+/// The size of the view is the one of its screen, and the one of a text is what it says.
+pub(super) fn can_resize(document: &Document) -> bool {
+    document.selected() != Some(&[0]) && document.selected_node().is_some()
+}
+
+/// In the middle of the right side and of the bottom, and in the corner.
+fn handles(bounds: Bounds<Pixels>) -> [Bounds<Pixels>; 3] {
+    let (corner, middle) = (bounds.bottom_right(), bounds.center());
+    [point(corner.x, middle.y), point(middle.x, corner.y), corner]
+        .map(|at| Bounds::centered_at(at, size(px(7.), px(7.))))
 }
 
 struct Mark {
@@ -112,10 +137,10 @@ impl Mark {
             .px(padding)
             .child(label)
             .into_any_element();
-        let size = label.layout_as_root(AvailableSpace::min_size(), window, cx);
+        let label_size = label.layout_as_root(AvailableSpace::min_size(), window, cx);
         let bounds = area.bounds;
         let y = if is_selected {
-            let over = bounds.top() - size.height;
+            let over = bounds.top() - label_size.height;
             if over < canvas.top() {
                 bounds.top()
             } else {
@@ -123,7 +148,7 @@ impl Mark {
             }
         } else {
             let under = bounds.bottom();
-            under.min(canvas.bottom() - size.height)
+            under.min(canvas.bottom() - label_size.height)
         };
         label.prepaint_at(point(bounds.left(), y), window, cx);
         Self {

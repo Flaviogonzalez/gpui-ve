@@ -16,6 +16,7 @@ pub type Notes = BTreeSet<String>;
 /// down it also finds out what is needed to know where a node can be dropped.
 pub(super) fn draw(
     component: &Component,
+    root: usize,
     areas: &Areas,
     zoom: f32,
     is_pressed: bool,
@@ -30,7 +31,7 @@ pub(super) fn draw(
         notes: Notes::new(),
     };
     let body = component.body.as_ref()?;
-    Some(drawing.node(body, &[]))
+    Some(drawing.node(body, &[root]))
 }
 
 pub fn notes(component: &Component) -> Notes {

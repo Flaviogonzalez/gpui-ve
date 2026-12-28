@@ -1,16 +1,22 @@
 //! What is being edited. It doesn't know how it is shown.
 
-use std::collections::BTreeMap;
 use std::path::{Path as FilePath, PathBuf};
 use std::{fs, io};
 
-use gpui_ve::{Catalog, Component, Destination, Node};
+use gpui_ve::{
+    Catalog, Component, Content, Destination, Direction, Layout, Length, Node, Place, Spot,
+};
 
-/// The position of a node in each of its containers, from the root, whose path is empty.
+use crate::property::Property;
+
+/// Which component of the file, and then the position in each of the containers of its body. The
+/// first component is the view, so its root is `[0]`. The canvas, where the components are, is the
+/// empty one.
 pub type Path = Vec<usize>;
 
 pub struct Document {
-    component: Component,
+    /// The view is the first component. The others are around it in the canvas.
+    catalog: Catalog,
     file: Option<PathBuf>,
     /// As it is in its file.
     saved: String,
@@ -22,15 +28,25 @@ pub struct Document {
 
 /// How it was before or after a change.
 struct Moment {
-    component: Component,
+    catalog: Catalog,
     selected: Option<Path>,
 }
 
 impl Document {
-    pub fn new(component: Component) -> Self {
+    pub fn new(view: Component) -> Self {
+        Self::of(Catalog {
+            name: view.name.clone(),
+            version: String::new(),
+            imports: Vec::new(),
+            theme: Default::default(),
+            components: vec![view],
+        })
+    }
+
+    fn of(catalog: Catalog) -> Self {
         Self {
-            saved: written(&component),
-            component,
+            saved: written(&catalog),
+            catalog,
             file: None,
             is_changed: false,
             selected: None,
@@ -45,25 +61,48 @@ impl Document {
         self
     }
 
-    /// Reads a view and checks it, so what is wrong is said before drawing it.
+    /// Reads a view and checks it, so what is wrong is said before drawing it. The file has a
+    /// catalog, or only the view.
     pub fn open(file: impl Into<PathBuf>) -> Result<Self, String> {
         let file = file.into();
         let json = fs::read_to_string(&file).map_err(|error| error.to_string())?;
-        let component: Component =
+        let json: serde_json::Value =
             serde_json::from_str(&json).map_err(|error| error.to_string())?;
-        if component.body.is_none() {
-            return Err("it has no body, so there is nothing to draw".into());
-        }
-        let problems = problems(&component);
-        if problems.is_empty() {
-            Ok(Self::new(component).with_file(file))
+        let document = if json.get("components").is_some() {
+            serde_json::from_value(json).map(Self::of)
         } else {
+            serde_json::from_value(json).map(Self::new)
+        };
+        let document = document.map_err(|error| error.to_string())?;
+        if document.catalog.components.is_empty() {
+            return Err("it has no components, so there is nothing to draw".into());
+        }
+        if let Some(opaque) = document.components().iter().find(|c| c.body.is_none()) {
+            let name = &opaque.name;
+            return Err(format!("`{name}` has no body, so there is nothing to draw"));
+        }
+        let problems = document.catalog.check();
+        if problems.is_empty() {
+            Ok(document.with_file(file))
+        } else {
+            let problems: Vec<_> = problems.iter().map(ToString::to_string).collect();
             Err(problems.join("\n  "))
         }
     }
 
+    /// The view.
     pub fn component(&self) -> &Component {
-        &self.component
+        &self.catalog.components[0]
+    }
+
+    /// The view, and what is around it.
+    pub fn components(&self) -> &[Component] {
+        &self.catalog.components
+    }
+
+    pub fn node(&self, path: &[usize]) -> Option<&Node> {
+        let (index, path) = path.split_first()?;
+        self.components().get(*index)?.node(path)
     }
 
     pub fn file(&self) -> Option<&FilePath> {
@@ -79,11 +118,17 @@ impl Document {
         self.selected.as_deref()
     }
 
-    pub fn selected_node(&self) -> Option<&Node> {
-        self.component.node(self.selected()?)
+    /// The component that has what is selected, and the path in its body.
+    pub fn selected_in(&self) -> Option<(&Component, &[usize])> {
+        let (index, path) = self.selected()?.split_first()?;
+        Some((self.components().get(*index)?, path))
     }
 
-    /// What decides where the selected node goes. The root has none.
+    pub fn selected_node(&self) -> Option<&Node> {
+        self.node(self.selected()?)
+    }
+
+    /// What decides where the selected node goes. A root has the canvas.
     pub fn container(&self) -> Option<&[usize]> {
         Some(self.selected()?.split_last()?.1)
     }
@@ -92,41 +137,145 @@ impl Document {
         self.selected = path;
     }
 
-    /// From the root there is nowhere to go, so nothing is selected.
+    /// From a root there is nowhere to go, so nothing is selected.
     pub fn select_container(&mut self) {
-        self.selected = self.container().map(<[usize]>::to_vec);
+        let container = self.container().filter(|path| !path.is_empty());
+        self.selected = container.map(<[usize]>::to_vec);
     }
 
-    /// Changes the component, given the path of the selected node. Nothing changes when it can't
-    /// be done or what comes out is wrong, and then it returns false.
+    /// Changes the component of what is selected, given the path in its body. Nothing changes when
+    /// it can't be done or what comes out is wrong, and then it returns false.
     pub fn edit(&mut self, change: impl FnOnce(&mut Component, &[usize]) -> Option<()>) -> bool {
-        let Some(path) = self.selected.clone() else {
+        let Some(selected) = self.selected.clone() else {
             return false;
         };
-        self.change(|component| {
-            change(component, &path)?;
-            Some(path)
+        self.change(|catalog| {
+            let (index, path) = selected.split_first()?;
+            change(catalog.components.get_mut(*index)?, path)?;
+            Some(Some(selected))
         })
     }
 
-    /// Moves a node and selects it. Nothing changes when it can't go there.
-    pub fn move_node(&mut self, from: &[usize], to: Destination) {
-        self.change(|component| component.move_node(from, to));
+    /// Moves a node or a text and selects it. In the canvas, its place is from the corner of the
+    /// view. Nothing changes when it can't go there.
+    pub fn move_node(&mut self, from: &[usize], mut to: Destination) -> bool {
+        self.change(|catalog| {
+            let (&root, inner) = from.split_first()?;
+            if to.container.first() == Some(&root) {
+                to.container.remove(0);
+                let moved = catalog.components.get_mut(root)?.move_node(inner, to)?;
+                return Some(Some([vec![root], moved].concat()));
+            }
+            if inner.is_empty() && to.container.is_empty() {
+                catalog.components.get_mut(root)?.at = Some(spot(&to)?);
+                return Some(Some(vec![root]));
+            }
+            let content = take(catalog, from)?;
+            // The ones after a component that is not there any more are one position before.
+            if inner.is_empty() && to.container.first().is_some_and(|other| *other > root) {
+                to.container[0] -= 1;
+            }
+            put(catalog, content, to).map(Some)
+        })
+    }
+
+    /// Takes something out to the canvas. What had its size from its container keeps the one it
+    /// has now.
+    pub fn take_out(&mut self, from: &[usize], to: Destination, size: [f32; 2]) -> bool {
+        let is_hugging = from.split_last().is_some_and(|(_, container)| {
+            matches!(
+                self.node(container).and_then(|node| node.layout.as_ref()),
+                Some(Layout::Flex(flex))
+                    if matches!(flex.direction, Direction::Row | Direction::RowReverse)
+            )
+        });
+        self.change(|catalog| {
+            let mut content = take(catalog, from)?;
+            if let Content::Node(node) = &mut content {
+                let sides = [(Property::Width, !is_hugging), (Property::Height, false)];
+                for ((property, is_filled), now) in sides.into_iter().zip(size) {
+                    let said = property.read_node(node);
+                    let is_auto = matches!(said.as_deref(), None | Some("auto"));
+                    if is_auto && is_filled || said.is_some_and(|said| said.ends_with('%')) {
+                        property.write_node(node, &now.ceil().to_string())?;
+                    }
+                }
+            }
+            put(catalog, content, to).map(Some)
+        })
+    }
+
+    /// Adds something new and selects it.
+    pub fn insert(&mut self, content: Content, to: Destination) -> bool {
+        self.change(|catalog| put(catalog, content, to).map(Some))
+    }
+
+    /// Takes out what is selected. The view can't be.
+    pub fn delete(&mut self) -> bool {
+        let Some(selected) = self.selected.clone().filter(|path| path[..] != [0]) else {
+            return false;
+        };
+        self.change(|catalog| {
+            take(catalog, &selected)?;
+            let container = &selected[..selected.len() - 1];
+            Some((!container.is_empty()).then(|| container.to_vec()))
+        })
+    }
+
+    /// Another one like what is selected, after it.
+    pub fn duplicate(&mut self) -> bool {
+        let Some(selected) = self.selected.clone().filter(|path| path[..] != [0]) else {
+            return false;
+        };
+        self.change(|catalog| {
+            let (index, container) = selected.split_last()?;
+            if container.is_empty() {
+                let mut copy = catalog.components.get(*index)?.clone();
+                let at = copy.at.unwrap_or_default();
+                copy.name = free_name(catalog, &copy.name);
+                copy.at = Some(Spot {
+                    x: at.x + 24,
+                    y: at.y + 24,
+                });
+                catalog.components.push(copy);
+                return Some(Some(vec![catalog.components.len() - 1]));
+            }
+            let component = catalog.components.get(selected[0])?;
+            let content = component.content(&selected[1..])?.clone();
+            let place = match &content {
+                Content::Node(node) => match node.place.clone() {
+                    // The same cell is taken.
+                    Some(Place::Cell(mut cell)) => {
+                        cell.column = None;
+                        cell.row = None;
+                        (cell != Default::default()).then_some(Place::Cell(cell))
+                    }
+                    place => place,
+                },
+                _ => None,
+            };
+            let to = Destination {
+                container: container.to_vec(),
+                index: index + 1,
+                place,
+            };
+            put(catalog, content, to).map(Some)
+        })
     }
 
     /// The change returns what is selected after it.
-    fn change(&mut self, change: impl FnOnce(&mut Component) -> Option<Path>) -> bool {
-        let mut component = self.component.clone();
-        let Some(selected) = change(&mut component) else {
+    fn change(&mut self, change: impl FnOnce(&mut Catalog) -> Option<Option<Path>>) -> bool {
+        let mut catalog = self.catalog.clone();
+        let Some(selected) = change(&mut catalog) else {
             return false;
         };
-        if written(&component) == written(&self.component) {
+        if written(&catalog) == written(&self.catalog) {
             return true;
         }
-        if !problems(&component).is_empty() {
+        if !catalog.check().is_empty() {
             return false;
         }
-        let before = self.replace(component, Some(selected));
+        let before = self.replace(catalog, selected);
         self.undo.push(before);
         self.redo.clear();
         true
@@ -142,23 +291,23 @@ impl Document {
 
     pub fn undo(&mut self) {
         if let Some(moment) = self.undo.pop() {
-            let after = self.replace(moment.component, moment.selected);
+            let after = self.replace(moment.catalog, moment.selected);
             self.redo.push(after);
         }
     }
 
     pub fn redo(&mut self) {
         if let Some(moment) = self.redo.pop() {
-            let before = self.replace(moment.component, moment.selected);
+            let before = self.replace(moment.catalog, moment.selected);
             self.undo.push(before);
         }
     }
 
     /// Returns how it was.
-    fn replace(&mut self, component: Component, selected: Option<Path>) -> Moment {
-        self.is_changed = written(&component) != self.saved;
+    fn replace(&mut self, catalog: Catalog, selected: Option<Path>) -> Moment {
+        self.is_changed = written(&catalog) != self.saved;
         Moment {
-            component: std::mem::replace(&mut self.component, component),
+            catalog: std::mem::replace(&mut self.catalog, catalog),
             selected: std::mem::replace(&mut self.selected, selected),
         }
     }
@@ -171,31 +320,87 @@ impl Document {
         let mut name = file.file_name().unwrap_or_default().to_owned();
         name.push(".new");
         let new = file.with_file_name(name);
-        fs::write(&new, written(&self.component))?;
+        fs::write(&new, written(&self.catalog))?;
         fs::rename(new, file)?;
-        self.saved = written(&self.component);
+        self.saved = written(&self.catalog);
         self.is_changed = false;
         Ok(())
     }
 }
 
 /// As it goes in a file.
-fn written(component: &Component) -> String {
-    let json = serde_json::to_string_pretty(component).expect("a component is always JSON");
+fn written(catalog: &Catalog) -> String {
+    let json = serde_json::to_string_pretty(catalog).expect("a catalog is always JSON");
     json + "\n"
 }
 
-fn problems(component: &Component) -> Vec<String> {
-    let catalog = Catalog {
-        name: component.name.clone(),
-        version: String::new(),
-        imports: Vec::new(),
-        theme: BTreeMap::new(),
-        components: vec![component.clone()],
+/// Out of its container, or out of the canvas with its whole component. The view stays.
+fn take(catalog: &mut Catalog, path: &[usize]) -> Option<Content> {
+    match path {
+        [] | [0] => None,
+        [root] if *root < catalog.components.len() => {
+            let body = catalog.components.remove(*root).body?;
+            Some(Content::Node(Box::new(body)))
+        }
+        [root, inner @ ..] => catalog.components.get_mut(*root)?.remove(inner),
+    }
+}
+
+/// In a container, or in the canvas as a component of its own.
+fn put(catalog: &mut Catalog, content: Content, mut to: Destination) -> Option<Path> {
+    if !to.container.is_empty() {
+        let root = to.container.remove(0);
+        let path = catalog.components.get_mut(root)?.insert(content, to)?;
+        return Some([vec![root], path].concat());
+    }
+    let at = Some(spot(&to)?);
+    let (name, mut body) = match content {
+        Content::Node(node) => ("Frame", *node),
+        // A component is made of elements.
+        content => {
+            let slots = [("children".to_owned(), vec![content])].into();
+            let element = "div".into();
+            let body = Node {
+                element,
+                slots,
+                ..Node::default()
+            };
+            ("Text", body)
+        }
     };
-    let problems = catalog.check();
-    problems
-        .into_iter()
-        .map(|problem| problem.message)
-        .collect()
+    body.place = None;
+    catalog.components.push(Component {
+        name: free_name(catalog, name),
+        description: String::new(),
+        properties: Vec::new(),
+        screen: None,
+        at,
+        commands: Vec::new(),
+        code: None,
+        body: Some(body),
+    });
+    Some(vec![catalog.components.len() - 1])
+}
+
+/// The place of something in the canvas.
+pub(crate) fn spot(to: &Destination) -> Option<Spot> {
+    let Some(Place::Absolute(place)) = &to.place else {
+        return None;
+    };
+    let pixels = |side| match side {
+        Some(Length::Px(value)) => Some(value as i32),
+        _ => None,
+    };
+    Some(Spot {
+        x: pixels(place.left)?,
+        y: pixels(place.top)?,
+    })
+}
+
+/// This name, or with a number when there is another one.
+fn free_name(catalog: &Catalog, name: &str) -> String {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let names = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}{n}")));
+    let mut free = names.filter(|name| catalog.component(name).is_none());
+    free.next().expect("there is always another number")
 }

@@ -20,22 +20,31 @@ use crate::{screen, theme};
 
 pub(crate) fn inspector(editor: &Editor, cx: &Context<Editor>) -> impl IntoElement + use<> {
     let document = editor.document().read(cx);
-    let component = document.component();
-    let (title, sections) = match (document.selected(), document.selected_node()) {
-        (Some([]), Some(node)) => {
-            let mut sections = vec![position::screen(component, editor, cx)];
-            // Usually it takes all of the screen, and then there is nothing else to say.
-            let full = Some("100%".to_owned());
-            let sides = [Property::Width, Property::Height];
-            if sides.iter().any(|side| side.read_node(node) != full) {
-                sections.push(position::size(node, editor, cx));
-            }
-            sections.extend(looks(node, editor, cx));
-            (screen::name(screen::of(component)).to_owned(), sections)
+    let (title, sections) = match (document.selected_in(), document.selected_node()) {
+        (Some((component, path)), Some(node)) => {
+            let is_view = document.selected() == Some(&[0]);
+            let (title, first) = if !path.is_empty() {
+                let container = document.container().and_then(|path| document.node(path));
+                let position =
+                    container.map(|container| position::position(node, container, editor, cx));
+                (node.element.clone(), position)
+            } else if is_view {
+                let name = screen::name(screen::of(component)).to_owned();
+                (name, Some(position::screen(component, editor, cx)))
+            } else {
+                (
+                    component.name.clone(),
+                    Some(position::component(editor, cx)),
+                )
+            };
+            let mut sections: Vec<_> = first.into_iter().collect();
+            sections.extend(looks(node, is_view, editor, cx));
+            (title, sections)
         }
-        (_, Some(node)) => (node.element.clone(), of_node(node, document, editor, cx)),
-        (Some(path), None) => ("Text".into(), of_text(component.content(path), editor, cx)),
-        (None, None) => ("View".into(), of_view(document)),
+        (Some((component, path)), None) => {
+            ("Text".into(), of_text(component.content(path), editor, cx))
+        }
+        _ => ("View".into(), of_view(document)),
     };
     div()
         .size_full()
@@ -55,14 +64,15 @@ pub(crate) fn inspector(editor: &Editor, cx: &Context<Editor>) -> impl IntoEleme
 fn of_view(document: &Document) -> Vec<Div> {
     let component = document.component();
     let hint = div().text_color(theme::dim());
-    let hint = hint.child("Click an element to change it.");
+    let hint = hint
+        .child("Click an element to change it, or draw a new one: F for a frame, T for a text.");
     let mut sections = vec![section("Selection").child(hint)];
     if !component.properties.is_empty() {
         let names = component.properties.iter();
         let names = names.map(|property| SharedString::from(property.name.clone()));
         sections.push(section("Properties").children(names));
     }
-    let notes = notes(component);
+    let notes: Vec<_> = document.components().iter().flat_map(notes).collect();
     if !notes.is_empty() {
         let notes = notes.into_iter().map(SharedString::from);
         sections.push(section("Not drawn as it is").children(notes));
@@ -70,26 +80,14 @@ fn of_view(document: &Document) -> Vec<Div> {
     sections
 }
 
-fn of_node(node: &Node, document: &Document, editor: &Editor, cx: &Context<Editor>) -> Vec<Div> {
-    let mut sections = Vec::new();
-    let container = document.container();
-    let container = container.and_then(|path| document.component().node(path));
-    if let Some(container) = container {
-        sections.push(position::position(node, container, editor, cx));
-    }
-    sections.push(position::size(node, editor, cx));
-    sections.extend(looks(node, editor, cx));
-    sections
-}
-
-/// What the screen and what is in it have in common.
-fn looks(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Vec<Div> {
-    let mut sections = Vec::new();
-    if node.element == "div" {
-        sections.push(layout::layout(node, editor, cx));
-    }
-    sections.push(style::typography(node, editor, cx));
-    sections.push(style::styles(node, editor, cx));
+/// How it looks, in the same order for everything.
+fn looks(node: &Node, is_view: bool, editor: &Editor, cx: &Context<Editor>) -> Vec<Div> {
+    let mut sections = vec![style::typography(node, editor, cx)];
+    sections.extend(style::colors(editor, cx));
+    sections.push(layout::layout(node, is_view, editor, cx));
+    sections.push(style::border(node, editor, cx));
+    sections.push(style::appearance(node, editor, cx));
+    sections.push(style::shadow(node, editor, cx));
     sections.extend(read_only(node));
     sections
 }
@@ -159,6 +157,7 @@ fn calls(method: &Method) -> Vec<Div> {
             StyleValue::Length(Length::Relative(value)) => format!("{} %", value * 100.),
             StyleValue::Length(Length::Auto) => "auto".into(),
             StyleValue::Theme(value) => value.theme.clone(),
+            StyleValue::Text(value) => value.text.clone(),
             StyleValue::Color(value) => value.clone(),
         };
         row(name).child(SharedString::from(text))

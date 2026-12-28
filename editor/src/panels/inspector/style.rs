@@ -1,13 +1,16 @@
 //! How the node and the texts in it look.
 
-use gpui::Overflow;
-use gpui::{Context, Div, FontWeight, ParentElement, StyleRefinement, TextAlign, Visibility};
-use gpui_ve::{Length, Node, StyleValue};
+use gpui::{
+    BorderStyle, Context, Div, FontStyle, FontWeight, Overflow, ParentElement, StyleRefinement,
+    TextAlign, Visibility,
+};
+use gpui_ve::{Node, StyleValue};
 
+use super::layout::{MARGIN, PADDING};
 use crate::editor::Editor;
 use crate::panels::controls::{Choice, field, list, options};
 use crate::property::Property;
-use crate::style::{clear, resolve, set};
+use crate::style::{apply, clear, resolve, set};
 use crate::ui::{row, section};
 
 const WEIGHTS: [(&str, f64); 6] = [
@@ -28,24 +31,53 @@ const ALIGN: [(&str, &str, TextAlign); 3] = [
 const HIDDEN: &str = "overflow_hidden";
 const INVISIBLE: &str = "invisible";
 
+const ITALIC: &str = "italic";
+const DASHED: &str = "border_dashed";
+const UNDERLINE: &str = "underline";
+const STRIKE: &str = "line_through";
+
+/// The ones of GPUI. Any of them says all of the shadow.
+const SHADOWS: [(&str, &str); 7] = [
+    ("2XS", "shadow_2xs"),
+    ("XS", "shadow_xs"),
+    ("Small", "shadow_sm"),
+    ("Medium", "shadow_md"),
+    ("Large", "shadow_lg"),
+    ("XL", "shadow_xl"),
+    ("2XL", "shadow_2xl"),
+];
+
 /// Every method that has a control, with any value. What they don't cover is shown apart.
 pub(super) fn shown() -> Vec<(&'static str, Option<StyleValue>)> {
     use Property::*;
-    let color = || StyleValue::Color("#000000".into());
-    let lengths = [Width, Height, PaddingX, PaddingY, FontSize, Radius, Border];
-    let lengths = lengths.map(|property| (property, StyleValue::Length(Length::Px(0.))));
-    let colors = [TextColor, Fill, BorderColor].map(|property| (property, color()));
-    let opacity = [(Opacity, StyleValue::Number(1.))];
-    let fields = lengths.into_iter().chain(colors).chain(opacity);
-    let fields = fields.filter_map(|(property, value)| Some((property.method()?, Some(value))));
+    let fields = [
+        Width,
+        Height,
+        FontFamily,
+        FontSize,
+        LineHeight,
+        TextColor,
+        Fill,
+        Radius,
+        Border,
+        BorderColor,
+        Opacity,
+    ];
+    let fields = fields.into_iter().chain(MARGIN).chain(PADDING);
+    let fields = fields.filter_map(|property| Some((property.method()?, Some(property.like()))));
     let weight = ("font_weight", Some(StyleValue::Number(400.)));
     let plain = [
-        weight,
-        (ALIGN[0].1, None),
-        (HIDDEN, None),
-        (INVISIBLE, None),
+        ALIGN[0].1,
+        HIDDEN,
+        INVISIBLE,
+        ITALIC,
+        DASHED,
+        UNDERLINE,
+        STRIKE,
+        SHADOWS[0].1,
     ];
-    fields.chain(plain).collect()
+    let plain = plain.map(|method| (method, None));
+    fields.chain([weight]).chain(plain).collect()
 }
 
 pub(super) fn typography(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
@@ -78,14 +110,50 @@ pub(super) fn typography(node: &Node, editor: &Editor, cx: &Context<Editor>) -> 
             Some(())
         })
     });
+    let is_italic = text.font_style == Some(FontStyle::Italic);
+    let is_underlined = text.underline.is_some();
+    let is_struck = text.strikethrough.is_some();
+    let none = Choice::new("None", !is_underlined && !is_struck, |component, path| {
+        let node = component.node_mut(path)?;
+        clear(node, (UNDERLINE, None));
+        clear(node, (STRIKE, None));
+        Some(())
+    });
+    // A text can have both.
+    let lines = [
+        none,
+        toggle("Under", UNDERLINE, is_underlined),
+        toggle("Strike", STRIKE, is_struck),
+    ];
     section("Typography")
+        .child(row("Font").child(field(Property::FontFamily, "")))
         .child(row("Size").child(field(Property::FontSize, "")))
         .child(row("Weight").child(list("weight", weights, editor, cx)))
-        .child(row("Color").child(field(Property::TextColor, "")))
+        .child(row("Style").child(options(switch(ITALIC, is_italic, ["Normal", "Italic"]), cx)))
+        .child(row("Line height").child(field(Property::LineHeight, "")))
         .child(row("Align").child(options(align, cx)))
+        .child(row("Decoration").child(options(lines, cx)))
 }
 
-pub(super) fn styles(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
+/// The color of the text, and what is behind it.
+pub(super) fn colors(editor: &Editor, cx: &Context<Editor>) -> [Div; 2] {
+    let field = |property| field(property, "", editor, cx);
+    [
+        section("Color").child(row("Text").child(field(Property::TextColor))),
+        section("Background").child(row("Fill").child(field(Property::Fill))),
+    ]
+}
+
+pub(super) fn border(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
+    let field = |property| field(property, "", editor, cx);
+    let is_dashed = resolve(node).border_style == Some(BorderStyle::Dashed);
+    section("Border")
+        .child(row("Color").child(field(Property::BorderColor)))
+        .child(row("Style").child(options(switch(DASHED, is_dashed, ["Solid", "Dashed"]), cx)))
+        .child(row("Width").child(field(Property::Border)))
+}
+
+pub(super) fn appearance(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
     let field = |property, hint| field(property, hint, editor, cx);
     let style = resolve(node);
     let overflow = style.overflow;
@@ -93,17 +161,42 @@ pub(super) fn styles(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div 
     let is_invisible = style.visibility == Some(Visibility::Hidden);
     let visible = switch(INVISIBLE, is_invisible, ["Yes", "No"]);
     let overflow = switch(HIDDEN, is_hidden, ["Visible", "Hidden"]);
-    section("Styles")
+    section("Appearance")
         .child(row("Opacity").child(field(Property::Opacity, "%")))
         .child(row("Visible").child(options(visible, cx)))
-        .child(row("Fill").child(field(Property::Fill, "")))
         .child(row("Overflow").child(options(overflow, cx)))
-        .child(row("Radius").child(field(Property::Radius, "")))
-        .child(
-            row("Border")
-                .child(field(Property::Border, ""))
-                .child(field(Property::BorderColor, "")),
-        )
+        .child(row("Corners").child(field(Property::Radius, "")))
+}
+
+pub(super) fn shadow(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
+    let now = resolve(node).box_shadow;
+    let none = Choice::new("None", now.is_none(), |component, path| {
+        clear(component.node_mut(path)?, (SHADOWS[0].1, None));
+        Some(())
+    });
+    let shadows = SHADOWS.map(|(name, method)| {
+        let style = apply(StyleRefinement::default(), method, None);
+        let is_on = now.is_some() && style.is_ok_and(|style| style.box_shadow == now);
+        Choice::new(name, is_on, move |component, path| {
+            set(component.node_mut(path)?, (method, None));
+            Some(())
+        })
+    });
+    let shadows = std::iter::once(none).chain(shadows).collect();
+    section("Shadow").child(row("Shadow").child(list("shadow", shadows, editor, cx)))
+}
+
+/// Puts a method or takes it out.
+fn toggle(name: &'static str, method: &'static str, is_on: bool) -> Choice {
+    Choice::new(name, is_on, move |component, path| {
+        let node = component.node_mut(path)?;
+        if is_on {
+            clear(node, (method, None));
+        } else {
+            set(node, (method, None));
+        }
+        Some(())
+    })
 }
 
 /// Without a method and with it.

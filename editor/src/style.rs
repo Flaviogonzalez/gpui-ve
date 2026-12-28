@@ -42,6 +42,10 @@ pub(crate) fn apply(
             };
             with_color(style, name, rgba(color.0).into())
         }
+        Some(StyleValue::Text(value)) => {
+            let text = value.text.clone();
+            (name == "font_family").then(|| style.font_family(text))
+        }
         Some(StyleValue::Theme(value)) => {
             return Err(format!(
                 "`{name}` uses `{}` of the theme, which is not read yet",

@@ -85,47 +85,59 @@ impl Component {
         Some(())
     }
 
-    /// Moves a node with all that is in it, or a text, and returns its new path. Nothing changes
-    /// when it can't go there: the root can't be moved, nothing goes inside itself, and only a node
-    /// can say its place.
-    pub fn move_node(&mut self, from: &[usize], to: Destination) -> Option<Vec<usize>> {
-        let (&position, parent) = from.split_last()?;
-        let Destination {
-            mut container,
-            mut index,
-            place,
-        } = to;
-        if !matches!(self.content(from)?, Content::Node(_)) && place.is_some() {
+    /// Puts something in a `div`, and returns its path. Nothing changes when it can't go there:
+    /// only a node can say its place.
+    pub fn insert(&mut self, content: Content, to: Destination) -> Option<Vec<usize>> {
+        let mut content = content;
+        match &mut content {
+            Content::Node(node) => node.place = to.place,
+            _ if to.place.is_some() => return None,
+            _ => {}
+        }
+        let target = self.node_mut(&to.container)?;
+        if target.element != "div" || to.index > target.children().len() {
             return None;
         }
-        let target = self.node(&container)?;
-        if container.starts_with(from) || target.element != "div" || index > target.children().len()
-        {
-            return None;
-        }
+        let siblings = target.slots.entry("children".into()).or_default();
+        siblings.insert(to.index, content);
+        Some([to.container, vec![to.index]].concat())
+    }
 
-        // Without it, what came after it in its container is one position before.
-        if container == parent {
-            index -= usize::from(index > position);
-        } else if container.starts_with(parent) && container[parent.len()] > position {
-            container[parent.len()] -= 1;
-        }
-
-        let body = self.body.as_mut()?;
-        let slots = &mut body.at_mut(parent)?.slots;
+    /// Takes something out of its container. The root can't be.
+    pub fn remove(&mut self, path: &[usize]) -> Option<Content> {
+        self.content(path)?;
+        let (&index, container) = path.split_last()?;
+        let slots = &mut self.node_mut(container)?.slots;
         let siblings = slots.get_mut("children")?;
-        let mut content = siblings.remove(position);
+        let content = siblings.remove(index);
         if siblings.is_empty() {
             slots.remove("children");
         }
-        if let Content::Node(node) = &mut content {
-            node.place = place;
+        Some(content)
+    }
+
+    /// Moves a node with all that is in it, or a text, and returns its new path. Nothing changes
+    /// when it can't go there: the root can't be moved, nothing goes inside itself, and only a node
+    /// can say its place.
+    pub fn move_node(&mut self, from: &[usize], mut to: Destination) -> Option<Vec<usize>> {
+        let (&position, parent) = from.split_last()?;
+        let is_node = matches!(self.content(from)?, Content::Node(_));
+        let target = self.node(&to.container)?;
+        if to.container.starts_with(from)
+            || target.element != "div"
+            || to.index > target.children().len()
+            || to.place.is_some() && !is_node
+        {
+            return None;
         }
-        let target = body.at_mut(&container)?;
-        let siblings = target.slots.entry("children".into()).or_default();
-        siblings.insert(index, content);
-        container.push(index);
-        Some(container)
+        // Without it, what came after it in its container is one position before.
+        if to.container == parent {
+            to.index -= usize::from(to.index > position);
+        } else if to.container.starts_with(parent) && to.container[parent.len()] > position {
+            to.container[parent.len()] -= 1;
+        }
+        let content = self.remove(from)?;
+        self.insert(content, to)
     }
 }
 

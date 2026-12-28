@@ -1,5 +1,5 @@
-//! The screen, and every node and text in it, inside its container. A click selects it, also when it can't be reached
-//! in the canvas.
+//! The view and what is around it, with every node and text inside its container. A click selects
+//! it, also when it can't be reached in the canvas.
 
 use gpui::{
     Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
@@ -18,8 +18,10 @@ pub(crate) fn tree(document: &Document, entity: &Entity<Document>) -> impl IntoE
         entity,
         rows: Vec::new(),
     };
-    if let Some(body) = &document.component().body {
-        tree.node(body, Vec::new());
+    for (root, component) in document.components().iter().enumerate() {
+        if let Some(body) = &component.body {
+            tree.node(body, vec![root]);
+        }
     }
     let rows = tree.rows;
     div()
@@ -65,11 +67,14 @@ impl Tree<'_> {
             .row(&path)
             .cursor_pointer()
             .child(icon)
-            .child(if path.is_empty() {
-                screen::name(screen::of(self.document.component())).into()
-            } else {
-                SharedString::from(node.element.clone())
-            });
+            .child(SharedString::from(match path[..] {
+                [root] => {
+                    let component = &self.document.components()[root];
+                    screen::shown(root, component)
+                        .map_or(component.name.clone(), |it| screen::name(it).into())
+                }
+                _ => node.element.clone(),
+            }));
         if node.element == "div" {
             let layout = SharedString::from(describe(node.layout.as_ref()));
             row = row.child(div().text_color(detail).child(layout));
@@ -128,7 +133,7 @@ impl Tree<'_> {
             .whitespace_nowrap()
             .overflow_hidden()
             .pr_2()
-            .pl(px(8. + 14. * path.len() as f32));
+            .pl(px(8. + 14. * (path.len() - 1) as f32));
         match self.document.selected() {
             Some(selected) if path == selected => row.bg(theme::selected()),
             Some(selected) if path.starts_with(selected) => row.bg(theme::in_selected()),

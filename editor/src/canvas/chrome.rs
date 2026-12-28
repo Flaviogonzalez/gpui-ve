@@ -1,19 +1,39 @@
 //! What is over the canvas and is not part of the view: the name of the screen and the zoom.
 
-use gpui::{Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div, px};
+use gpui::{
+    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled,
+    div, px,
+};
 
-use super::{Canvas, Look};
+use gpui_ve::Component;
+
+use super::drag::Press;
+use super::{Canvas, Gesture, Look};
 use crate::{screen, theme};
 
 impl Canvas {
-    /// Over the screen. A click selects it, also when what is in it covers it.
-    pub(super) fn title(&self, look: Look, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_selected = self.document.read(cx).selected() == Some(&[]);
-        let screen = self.screen;
+    /// Over a component. A click selects it, also when what is in it covers it, and what is not the
+    /// view can be dragged from here.
+    pub(super) fn title(
+        &self,
+        root: usize,
+        component: &Component,
+        look: Look,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_selected = self.document.read(cx).selected() == Some(&[root]);
+        let corner = look.point(component.at.unwrap_or_default());
+        let (name, size) = match screen::shown(root, component) {
+            Some(screen) => {
+                let size = format!("{} × {}", screen.width, screen.height);
+                (screen::name(screen).to_owned(), Some(size))
+            }
+            None => (component.name.clone(), None),
+        };
         div()
             .absolute()
-            .left(look.corner.x)
-            .top(look.corner.y - px(26.))
+            .left(corner.x)
+            .top(corner.y - px(if size.is_some() { 26. } else { 20. }))
             .flex()
             .gap_2()
             .whitespace_nowrap()
@@ -26,13 +46,14 @@ impl Canvas {
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|canvas, _, _, cx| {
+                cx.listener(move |canvas, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    canvas.select(Some(Vec::new()), cx);
+                    canvas.select(Some(vec![root]), cx);
+                    canvas.gesture = Some(Gesture::Press(Press::on(vec![root], event.position)));
                 }),
             )
-            .child(screen::name(screen))
-            .child(format!("{} × {}", screen.width, screen.height))
+            .child(name)
+            .children(size)
     }
 
     pub(super) fn zoom_bar(&self, look: Look, cx: &Context<Self>) -> impl IntoElement + use<> {

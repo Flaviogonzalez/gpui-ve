@@ -3,6 +3,7 @@
 use gpui::{Context, Div, ParentElement};
 use gpui_ve::{Align, Component, Direction, Flex, Grid, Justify, Layout, Node};
 
+use super::position::size;
 use crate::editor::Editor;
 use crate::panels::controls::{Choice, field, list, options};
 use crate::property::Property;
@@ -25,6 +26,20 @@ const DISTRIBUTE: [(&str, Option<Justify>); 7] = [
     ("Space evenly", Some(Justify::Evenly)),
 ];
 
+pub(super) const MARGIN: [Property; 4] = [
+    Property::MarginTop,
+    Property::MarginRight,
+    Property::MarginBottom,
+    Property::MarginLeft,
+];
+
+pub(super) const PADDING: [Property; 4] = [
+    Property::PaddingTop,
+    Property::PaddingRight,
+    Property::PaddingBottom,
+    Property::PaddingLeft,
+];
+
 const ALIGN: [(&str, Option<Align>); 6] = [
     ("Default", None),
     ("Start", Some(Align::Start)),
@@ -34,7 +49,8 @@ const ALIGN: [(&str, Option<Align>); 6] = [
     ("Stretch", Some(Align::Stretch)),
 ];
 
-pub(super) fn layout(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
+/// The view is as big as its screen, so it doesn't say its size nor what is left around it.
+pub(super) fn layout(node: &Node, is_view: bool, editor: &Editor, cx: &Context<Editor>) -> Div {
     let field = |property, hint| field(property, hint, editor, cx);
     let layout = node.layout.as_ref();
     // The gaps are the same in both, so they are kept.
@@ -63,7 +79,14 @@ pub(super) fn layout(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div 
         kind("Flex", matches!(layout, Some(Layout::Flex(_))), Some(flex)),
         kind("Grid", matches!(layout, Some(Layout::Grid(_))), Some(grid)),
     ];
-    let mut section = section("Layout").child(row("Type").child(options(kinds, cx)));
+    let is_div = node.element == "div";
+    let mut section = section("Layout");
+    if is_div {
+        section = section.child(row("Display").child(options(kinds, cx)));
+    }
+    if !is_view {
+        section = section.children(size(node, editor, cx));
+    }
 
     match layout {
         Some(Layout::Flex(flex)) => {
@@ -109,11 +132,16 @@ pub(super) fn layout(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div 
                 .child(field(Property::GapY, "Y")),
         );
     }
-    section.child(
-        row("Padding")
-            .child(field(Property::PaddingX, "X"))
-            .child(field(Property::PaddingY, "Y")),
-    )
+    let sides = |name, [top, right, bottom, left]: [Property; 4]| {
+        [
+            row(name).child(field(top, "T")).child(field(right, "R")),
+            row("").child(field(bottom, "B")).child(field(left, "L")),
+        ]
+    };
+    if !is_view {
+        section = section.children(sides("Margin", MARGIN));
+    }
+    section.children(sides("Padding", PADDING))
 }
 
 fn change(component: &mut Component, path: &[usize], change: impl Fn(&mut Flex)) -> Option<()> {

@@ -61,7 +61,20 @@ pub(super) fn position(
     }
 }
 
-pub(super) fn size(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
+/// What a component that is around the view has, and nothing in a view does.
+pub(super) fn component(editor: &Editor, cx: &Context<Editor>) -> Div {
+    let field = |property, hint| field(property, hint, editor, cx);
+    section("Component")
+        .child(row("Name").child(field(Property::Name, "")))
+        .child(
+            row("Canvas")
+                .child(field(Property::X, "X"))
+                .child(field(Property::Y, "Y")),
+        )
+}
+
+/// The width and the height, each one in its row.
+pub(super) fn size(node: &Node, editor: &Editor, cx: &Context<Editor>) -> [Div; 2] {
     let [width, height] = editor.size(cx).unwrap_or([0.; 2]);
     let side = |name, id, property: Property, now: f32| {
         let value = property.read_node(node);
@@ -82,9 +95,10 @@ pub(super) fn size(node: &Node, editor: &Editor, cx: &Context<Editor>) -> Div {
             .child(field(property, "", editor, cx))
             .child(list(id, choices, editor, cx))
     };
-    section("Size")
-        .child(side("Width", "width", Property::Width, width))
-        .child(side("Height", "height", Property::Height, height))
+    [
+        side("Width", "width", Property::Width, width),
+        side("Height", "height", Property::Height, height),
+    ]
 }
 
 /// The window the view is made for.

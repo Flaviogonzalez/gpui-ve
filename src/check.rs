@@ -119,6 +119,7 @@ fn as_component(item: &[Property]) -> Component {
         description: String::new(),
         properties: item.to_vec(),
         screen: None,
+        at: None,
         commands: Vec::new(),
         code: None,
         body: None,
@@ -555,11 +556,23 @@ fn check_style(
         }
         (Some(StyleValue::Length(length)), _) => check_length(name, *length, report),
         (Some(_), Some(_)) => report(format!("`{name}` takes a length, with its unit")),
+        (value, None) if takes_text(name) != matches!(value, Some(StyleValue::Text(_))) => {
+            report(if takes_text(name) {
+                format!("`{name}` takes a text")
+            } else {
+                format!("`{name}` doesn't take a text")
+            });
+        }
         (Some(StyleValue::Color(color)), None) if Color::parse(color).is_none() => {
             report(format!("`{color}` is not a color"));
         }
         _ => {}
     }
+}
+
+/// The style methods that take a text.
+fn takes_text(method: &str) -> bool {
+    method == "font_family"
 }
 
 fn check_length(method: &str, length: Length, report: &mut dyn FnMut(String)) {

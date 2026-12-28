@@ -18,7 +18,7 @@ mod layout;
 mod measure;
 mod read;
 
-pub use body::{Condition, Content, Input, Method, Node, StyleRule, StyleValue, Theme};
+pub use body::{Condition, Content, Input, Method, Node, StyleRule, StyleValue, Text, Theme};
 pub use check::Problem;
 pub use code::{Code, Write};
 pub use color::Color;
@@ -38,12 +38,14 @@ use serde::{Deserialize, Serialize};
 pub struct Catalog {
     pub name: String,
     /// The version it was described from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     /// `use` paths every generated file needs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imports: Vec<String>,
     /// Expressions for the names a body uses for theme values, such as `color.primary`.
     /// They can use `cx`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub theme: BTreeMap<String, String>,
     pub components: Vec<Component>,
 }
@@ -58,6 +60,9 @@ pub struct Component {
     /// The window a view is made for. It is only for a view made in the editor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<Screen>,
+    /// Where it is in the canvas of the editor, when it is not in the screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Spot>,
     /// What a handler can ask the component to do, such as `open`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
@@ -75,6 +80,14 @@ pub struct Component {
 pub struct Screen {
     pub width: u16,
     pub height: u16,
+}
+
+/// A point of the canvas, in pixels from the corner of the first screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spot {
+    pub x: i32,
+    pub y: i32,
 }
 
 impl Catalog {

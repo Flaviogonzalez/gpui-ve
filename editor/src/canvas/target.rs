@@ -1,9 +1,11 @@
 //! Decides where what is dragged goes, from where GPUI put each node.
 
 use gpui::{Along, Axis, Bounds, Pixels, Point, point, px, size};
-use gpui_ve::{Absolute, Cell, Component, Destination, Direction, Grid, Layout, Length, Place};
+use gpui_ve::{Absolute, Cell, Destination, Direction, Grid, Layout, Length, Place};
 
+use super::look::Look;
 use super::track::{Area, Areas, Range};
+use crate::document::Document;
 
 /// How near the side of a node the pointer has to be to go beside it, and not in it.
 const SIDE: Pixels = px(12.);
@@ -23,13 +25,18 @@ pub struct Guide {
     pub is_line: bool,
 }
 
-/// What is being dragged.
+/// What is being dragged, or something new.
 pub(super) struct Dragged<'a> {
+    /// Empty when it is new.
     pub path: &'a [usize],
+    /// Only a node can say its place.
+    pub is_node: bool,
+    pub bounds: Bounds<Pixels>,
     /// From its corner to where it was grabbed.
     pub grabbed: Point<Pixels>,
-    /// How big everything is seen.
-    pub zoom: f32,
+    pub look: Look,
+    /// It is out of the screens, so it can stay in the canvas.
+    pub is_free: bool,
 }
 
 /// Something in a container that has a place in its order.
@@ -45,29 +52,38 @@ struct Sibling {
 
 /// Where it goes if it is dropped at this point. Nothing when it would stay where it is.
 pub(super) fn target(
-    component: &Component,
+    document: &Document,
     areas: &Areas,
     dragged: &Dragged,
     pointer: Point<Pixels>,
 ) -> Option<Target> {
-    // A text has no place of its own, so it only goes by order.
-    let node = component.node(dragged.path);
-    let own_place = node.and_then(|node| node.place.as_ref());
-    let area = areas.get(dragged.path)?;
+    let own_place = document
+        .node(dragged.path)
+        .and_then(|node| node.place.as_ref());
+    let area = areas.get(dragged.path);
     let hit = areas.find(|area| {
-        area.is_node && area.visible.contains(&pointer) && !area.path.starts_with(dragged.path)
-    })?;
+        area.is_node
+            && area.visible.contains(&pointer)
+            && (dragged.path.is_empty() || !area.path.starts_with(dragged.path))
+    });
+    let Some(hit) = hit else {
+        let bounds = Bounds::new(pointer - dragged.grabbed, dragged.bounds.size);
+        return dragged.is_free.then(|| Target {
+            to: dragged.look.on_canvas(bounds.origin),
+            guide: space(bounds),
+        });
+    };
 
     if let Some(Place::Absolute(place)) = own_place {
-        let container = if component.node(&hit.path)?.element == "div" {
+        let container = if document.node(&hit.path)?.element == "div" {
             hit
         } else {
             areas.get(hit.path.split_last()?.1)?
         };
-        let bounds = Bounds::new(pointer - dragged.grabbed, area.bounds.size);
+        let bounds = Bounds::new(pointer - dragged.grabbed, dragged.bounds.size);
         let index = match dragged.path.split_last() {
             Some((index, parent)) if parent == container.path => *index,
-            _ => component.node(&container.path)?.children().len(),
+            _ => document.node(&container.path)?.children().len(),
         };
         return Some(Target {
             to: Destination {
@@ -76,7 +92,7 @@ pub(super) fn target(
                     place,
                     bounds,
                     &container,
-                    dragged.zoom,
+                    dragged.look.zoom,
                 ))),
                 container: container.path,
             },
@@ -85,13 +101,14 @@ pub(super) fn target(
     }
 
     // Over itself it is over its container, however near of a side.
-    let container = if area.visible.contains(&pointer) {
+    let is_over_itself = area.is_some_and(|area| area.visible.contains(&pointer));
+    let container = if is_over_itself && dragged.path.len() > 1 {
         areas.get(dragged.path.split_last()?.1)?
     } else {
-        container(component, areas, hit, pointer)?
+        container(document, areas, hit, pointer)?
     };
-    let layout = component.node(&container.path)?.layout.as_ref();
-    let siblings = siblings(component, areas, &container, dragged.path);
+    let layout = document.node(&container.path)?.layout.as_ref();
+    let siblings = siblings(document, areas, &container, dragged.path);
     let own = match dragged.path.split_last() {
         Some((index, parent)) if parent == container.path => Some(*index),
         _ => None,
@@ -102,10 +119,10 @@ pub(super) fn target(
             Some(Place::Cell(cell)) => cell.clone(),
             _ => Cell::default(),
         };
-        let own = own.map(|index| (index, area.bounds));
+        let own = own.map(|index| (index, dragged.bounds));
         in_grid(grid, areas, &container, &siblings, cell, own, pointer)?
     } else {
-        let count = component.node(&container.path)?.children().len();
+        let count = document.node(&container.path)?.children().len();
         let (axis, reversed) = flow(layout);
         let (index, guide) = match nearest(&siblings, pointer) {
             Some(near) => beside(&siblings, near, axis, reversed, container.bounds, pointer),
@@ -119,7 +136,7 @@ pub(super) fn target(
     if own.is_some_and(|own| before(own) == before(index)) && place.as_ref() == own_place {
         return None;
     }
-    if node.is_none() && place.is_some() {
+    if !dragged.is_node && place.is_some() {
         return None;
     }
     Some(Target {
@@ -134,15 +151,20 @@ pub(super) fn target(
 
 /// The `div` under the pointer, or the one it is in when the pointer is at one of its sides.
 fn container(
-    component: &Component,
+    document: &Document,
     areas: &Areas,
     hit: Area,
     pointer: Point<Pixels>,
 ) -> Option<Area> {
-    let Some((_, parent)) = hit.path.split_last() else {
-        return Some(hit);
-    };
-    let axis = match component.node(parent)?.layout.as_ref() {
+    let (_, parent) = hit.path.split_last()?;
+    // A component has the canvas at its sides, and there it is not over it any more.
+    if parent.is_empty() {
+        return document
+            .node(&hit.path)
+            .is_some_and(|node| node.element == "div")
+            .then_some(hit);
+    }
+    let axis = match document.node(parent)?.layout.as_ref() {
         Some(Layout::Grid(grid)) if grid.columns > 1 => Axis::Horizontal,
         Some(Layout::Grid(_)) => Axis::Vertical,
         layout => flow(layout).0,
@@ -150,7 +172,7 @@ fn container(
     let (start, end) = range(hit.bounds, axis);
     let side = SIDE.min((end - start) * 0.25);
     let at = pointer.along(axis);
-    if component.node(&hit.path)?.element != "div" || at < start + side || at > end - side {
+    if document.node(&hit.path)?.element != "div" || at < start + side || at > end - side {
         areas.get(parent)
     } else {
         Some(hit)
@@ -171,17 +193,17 @@ fn flow(layout: Option<&Layout>) -> (Axis, bool) {
 }
 
 fn siblings(
-    component: &Component,
+    document: &Document,
     areas: &Areas,
     container: &Area,
     dragged: &[usize],
 ) -> Vec<Sibling> {
-    let count = component
+    let count = document
         .node(&container.path)
         .map_or(0, |node| node.children().len());
     let sibling = |index| {
         let path = [&container.path, &[index][..]].concat();
-        let place = component.node(&path).and_then(|node| node.place.as_ref());
+        let place = document.node(&path).and_then(|node| node.place.as_ref());
         let cell = match place {
             Some(Place::Cell(cell)) => cell.clone(),
             _ => Cell::default(),
@@ -380,7 +402,7 @@ pub(super) fn sides(
     }
 }
 
-fn space(bounds: Bounds<Pixels>) -> Guide {
+pub(super) fn space(bounds: Bounds<Pixels>) -> Guide {
     Guide {
         bounds,
         is_line: false,

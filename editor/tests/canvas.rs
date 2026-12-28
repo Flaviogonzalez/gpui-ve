@@ -42,6 +42,11 @@ fn look_at_corner(canvas: &Entity<Canvas>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// The path in the view, from the whole canvas.
+fn in_view(path: &[usize]) -> Vec<usize> {
+    [&[0], path].concat()
+}
+
 /// `[x, y, width, height]` of each node, by its path. It goes through the same way as a user:
 /// selecting must not move anything, so it is measured with a node selected.
 fn positions(view: Component, paths: &[&[usize]], cx: &mut TestAppContext) -> Vec<[f32; 4]> {
@@ -52,10 +57,14 @@ fn positions(view: Component, paths: &[&[usize]], cx: &mut TestAppContext) -> Ve
     look_at_corner(&view, cx);
     let bounds = |path: &&[usize]| {
         cx.run_until_parked();
-        let area = view.read_with(cx, |view, _| view.area(path)).unwrap();
+        let area = view
+            .read_with(cx, |view, _| view.area(&in_view(path)))
+            .unwrap();
         cx.simulate_click(area.bounds.center(), Modifiers::default());
         cx.run_until_parked();
-        let after = view.read_with(cx, |view, _| view.area(path)).unwrap();
+        let after = view
+            .read_with(cx, |view, _| view.area(&in_view(path)))
+            .unwrap();
         assert_eq!(area, after);
         numbers(area.bounds)
     };
@@ -192,9 +201,10 @@ fn click(view: Component, at: &[(f32, f32)], cx: &mut TestAppContext) -> Vec<(Ve
         cx.simulate_click(point(px(*x), px(*y)), Modifiers::default());
         cx.run_until_parked();
         document.read_with(cx, |document, _| {
-            let path = document.selected().map(<[usize]>::to_vec);
-            let container = document.container().map(|path| {
-                let node = document.component().node(path).unwrap();
+            let path = document.selected().map(|path| path[1..].to_vec());
+            let container = document.container().filter(|path| !path.is_empty());
+            let container = container.map(|path| {
+                let node = document.node(path).unwrap();
                 describe(node.layout.as_ref())
             });
             (path.unwrap_or(vec![99]), container.unwrap_or_default())
@@ -258,7 +268,7 @@ fn bounds(canvas: &Entity<Canvas>, path: &[usize], cx: &mut VisualTestContext) -
     cx.run_until_parked();
     numbers(
         canvas
-            .read_with(cx, |canvas, _| canvas.area(path))
+            .read_with(cx, |canvas, _| canvas.area(&in_view(path)))
             .unwrap()
             .bounds,
     )

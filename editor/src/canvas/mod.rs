@@ -3,6 +3,7 @@
 //! - `look` says from where the canvas is seen, and `chrome` is what is over it.
 //! - `draw` turns the body into elements of GPUI.
 //! - `track` knows where GPUI put each one.
+//! - `tool` creates something new, and `resize` changes the size of a node.
 //! - `drag` follows the button of the mouse, and `target` decides where a node would go.
 //! - `marks` shows it over the view.
 
@@ -11,30 +12,35 @@ mod drag;
 mod draw;
 mod look;
 mod marks;
+mod resize;
 mod target;
+mod tool;
 mod track;
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Context, CursorStyle, Entity, EventEmitter, InteractiveElement, IntoElement,
+    App, Bounds, Context, CursorStyle, Entity, EventEmitter, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, ScrollEvent, Styled, Window, black, canvas, div, px, white,
+    Render, ScrollEvent, Styled, Window, black, canvas, div, px, size, white,
 };
-use gpui_ve::{Absolute, Place, Screen};
+use gpui_ve::{Absolute, Component, Place, Screen};
 
-use crate::document::Document;
+use crate::document::{Document, Path};
 use crate::style::REM;
 use crate::{screen, theme};
 use drag::Press;
-use marks::Marks;
+use marks::{Marks, can_resize};
+use resize::{Resize, Sides};
+use tool::Drawn;
 use track::Areas;
 
 pub use draw::{Notes, notes};
 pub use look::Look;
 pub use marks::describe;
 pub use target::{Guide, Target};
+pub use tool::Tool;
 pub use track::Area;
 
 pub struct Canvas {
@@ -45,11 +51,16 @@ pub struct Canvas {
     look: Option<Look>,
     screen: Screen,
     gesture: Option<Gesture>,
+    tool: Option<Tool>,
+    /// The sides of the selected node that the pointer is over.
+    over: Option<Sides>,
 }
 
 /// What the button of the mouse is doing while it is down.
 enum Gesture {
     Press(Press),
+    Draw(Drawn),
+    Resize(Resize),
     /// Moving the canvas, from where the pointer was.
     Pan(Point<Pixels>),
 }
@@ -77,6 +88,8 @@ impl Canvas {
             bounds: Rc::default(),
             look: None,
             gesture: None,
+            tool: None,
+            over: None,
         }
     }
 
@@ -131,10 +144,21 @@ impl Canvas {
         Some(Place::Absolute(sides))
     }
 
-    /// Leaves what is being dragged where it was. False when there is nothing to cancel.
+    pub fn tool(&self) -> Option<Tool> {
+        self.tool
+    }
+
+    /// What the next click creates. With nothing, it selects.
+    pub fn use_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+        self.tool = tool;
+        cx.notify();
+    }
+
+    /// Leaves everything as it was. False when there is nothing to cancel.
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
         cx.notify();
-        self.gesture.take().is_some()
+        let had_tool = self.tool.take().is_some();
+        self.gesture.take().is_some() || had_tool
     }
 
     fn pressed(&self) -> Option<&Press> {
@@ -142,6 +166,29 @@ impl Canvas {
             Some(Gesture::Press(press)) => Some(press),
             _ => None,
         }
+    }
+
+    /// The sides of the selected node that are at this point.
+    fn side_at(&self, at: Point<Pixels>, cx: &App) -> Option<(Path, Bounds<Pixels>, Sides)> {
+        let document = self.document.read(cx);
+        let path = document.selected().filter(|_| can_resize(document))?;
+        let bounds = self.area(path)?.bounds;
+        Some((path.to_vec(), bounds, Sides::at(bounds, at)?))
+    }
+
+    /// Whether what is dropped here stays in the canvas, because it is out of every screen.
+    fn is_free(&self, at: Point<Pixels>, look: Look, cx: &App) -> bool {
+        let components = self.document.read(cx).components().iter().enumerate();
+        let mut screens = components.filter_map(|(root, component)| {
+            let screen = screen::shown(root, component)?;
+            let sides = [screen.width, screen.height].map(|side| px(f32::from(side) * look.zoom));
+            let corner = look.point(component.at.unwrap_or_default());
+            Some(Bounds::new(
+                corner + self.bounds.get().origin,
+                size(sides[0], sides[1]),
+            ))
+        });
+        !screens.any(|screen| screen.contains(&at))
     }
 
     fn select(&mut self, path: Option<Vec<usize>>, cx: &mut Context<Self>) {
@@ -160,6 +207,16 @@ impl Canvas {
             cx.emit(WriteText);
             return;
         }
+        if let Some(tool) = self.tool {
+            self.gesture = Some(Gesture::Draw(Drawn::new(tool, at)));
+            cx.notify();
+            return;
+        }
+        if let Some((path, bounds, sides)) = self.side_at(at, cx) {
+            self.gesture = Some(Gesture::Resize(Resize::new(path, bounds, sides, at)));
+            cx.notify();
+            return;
+        }
         let selected = self.document.read(cx).selected();
         let press = Press::new(at, selected, &self.areas);
         // It is not known yet if this is a click, so what is going to move stays selected.
@@ -175,16 +232,23 @@ impl Canvas {
     }
 
     fn move_to(&mut self, to: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(look) = &mut self.look else {
+        let Some(look) = self.look else {
             return;
         };
+        let is_free = self.is_free(to, look, cx);
+        let in_window = self.in_window(look);
         match &mut self.gesture {
             Some(Gesture::Press(press)) => {
-                let component = self.document.read(cx).component();
-                press.move_to(to, component, &self.areas, look.zoom);
+                let document = self.document.read(cx);
+                press.move_to(to, document, &self.areas, in_window, is_free);
             }
+            Some(Gesture::Draw(drawn)) => drawn.move_to(to),
+            Some(Gesture::Resize(resize)) => resize.move_to(to),
             Some(Gesture::Pan(from)) => {
-                look.corner += to - *from;
+                self.look = Some(Look {
+                    corner: look.corner + to - *from,
+                    ..look
+                });
                 *from = to;
             }
             None => return,
@@ -194,13 +258,52 @@ impl Canvas {
 
     fn release(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.move_to(at, cx);
-        if let Some(Gesture::Press(press)) = self.gesture.take() {
-            self.document.update(cx, |document, cx| {
-                press.finish(document);
+        let (Some(gesture), Some(look)) = (self.gesture.take(), self.look) else {
+            return;
+        };
+        let zoom = look.zoom;
+        let in_window = self.in_window(look);
+        let areas = self.areas.clone();
+        match gesture {
+            Gesture::Press(press) => self.document.update(cx, |document, cx| {
+                press.finish(document, &areas, zoom);
                 cx.notify();
-            });
+            }),
+            Gesture::Resize(resize) => self.document.update(cx, |document, cx| {
+                resize.finish(document, zoom);
+                cx.notify();
+            }),
+            Gesture::Draw(drawn) => {
+                self.tool = None;
+                let is_text = drawn.tool == Tool::Text;
+                let is_free = self.is_free(drawn.from(), look, cx);
+                let is_done = self.document.update(cx, |document, cx| {
+                    cx.notify();
+                    let is_done = drawn.finish(document, &areas, in_window, is_free);
+                    // In the canvas it is in an element, and what is written is what it says.
+                    if let Some(&[root]) = document.selected()
+                        && is_done
+                        && is_text
+                    {
+                        document.select(Some(vec![root, 0]));
+                    }
+                    is_done
+                });
+                if is_done && is_text {
+                    cx.emit(WriteText);
+                }
+            }
+            Gesture::Pan(_) => {}
         }
         cx.notify();
+    }
+
+    /// The areas are where they are in the window, and the look is from the corner of the canvas.
+    fn in_window(&self, look: Look) -> Look {
+        Look {
+            corner: look.corner + self.bounds.get().origin,
+            ..look
+        }
     }
 
     /// The wheel moves the canvas, and with Ctrl it is nearer or farther.
@@ -241,29 +344,41 @@ impl Canvas {
         measure.absolute().inset_0()
     }
 
-    fn view(&self, look: Look, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let component = self.document.read(cx).component();
+    /// The view in its screen, or a component that is around it.
+    fn component(
+        &self,
+        root: usize,
+        component: &Component,
+        look: Look,
+    ) -> impl IntoElement + use<> {
         let press = self.pressed();
         let dragged = press.and_then(Press::dragged);
         let zoom = look.zoom;
-        // As the window of an app, which has nothing but the view.
-        div()
+        let corner = look.point(component.at.unwrap_or_default());
+        let place = div()
             .absolute()
-            .left(look.corner.x)
-            .top(look.corner.y)
-            .w(px(f32::from(self.screen.width) * zoom))
-            .h(px(f32::from(self.screen.height) * zoom))
-            .overflow_hidden()
-            .bg(white())
-            .text_color(black())
-            .text_size(px(REM * zoom))
-            .children(draw::draw(
-                component,
-                &self.areas,
-                zoom,
-                press.is_some(),
-                dragged,
-            ))
+            .left(corner.x)
+            .top(corner.y)
+            .text_size(px(REM * zoom));
+        let place = match screen::shown(root, component) {
+            // As the window of an app, which has nothing but the view.
+            Some(screen) => place
+                .w(px(f32::from(screen.width) * zoom))
+                .h(px(f32::from(screen.height) * zoom))
+                .overflow_hidden()
+                .bg(white())
+                .text_color(black()),
+            // Over the canvas, which is dark.
+            None => place.text_color(theme::text()),
+        };
+        place.children(draw::draw(
+            component,
+            root,
+            &self.areas,
+            zoom,
+            press.is_some(),
+            dragged,
+        ))
     }
 
     fn marks(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -274,7 +389,12 @@ impl Canvas {
         } else {
             document.container()
         };
-        let marks = Marks::new(document, container, target.map(|target| target.guide));
+        let guide = match &self.gesture {
+            Some(Gesture::Draw(drawn)) => drawn.guide(),
+            Some(Gesture::Resize(resize)) => Some(resize.guide()),
+            _ => target.map(|target| target.guide),
+        };
+        let marks = Marks::new(document, container, guide);
         marks.over(self.areas.clone())
     }
 }
@@ -284,10 +404,16 @@ impl Render for Canvas {
         self.areas.clear();
         let is_moving = matches!(self.gesture, Some(Gesture::Pan(_)))
             || self.pressed().and_then(Press::dragged).is_some();
-        let cursor = if is_moving {
-            CursorStyle::ClosedHand
-        } else {
-            CursorStyle::Arrow
+        let sides = match &self.gesture {
+            Some(Gesture::Resize(resize)) => Some(resize.sides),
+            Some(_) => None,
+            None => self.over,
+        };
+        let cursor = match sides {
+            _ if is_moving => CursorStyle::ClosedHand,
+            _ if self.tool.is_some() => CursorStyle::Crosshair,
+            Some(sides) => sides.cursor(),
+            None => CursorStyle::Arrow,
         };
         let stage = div()
             .size_full()
@@ -312,6 +438,12 @@ impl Render for Canvas {
                 } else if canvas.gesture.is_some() {
                     // It was released where the window couldn't know.
                     canvas.cancel(cx);
+                } else {
+                    let over = canvas.side_at(event.position, cx).map(|side| side.2);
+                    if over != canvas.over {
+                        canvas.over = over;
+                        cx.notify();
+                    }
                 }
             }))
             .on_scroll(cx.listener(|canvas, event, _, cx| canvas.scroll(event, cx)));
@@ -336,11 +468,15 @@ impl Render for Canvas {
         let stage = stage.child(self.measure(cx));
         match self.look {
             None => stage,
-            Some(look) => stage
-                .child(self.title(look, cx))
-                .child(self.view(look, cx))
-                .child(self.marks(cx))
-                .child(self.zoom_bar(look, cx)),
+            Some(look) => {
+                let mut stage = stage;
+                for (root, component) in self.document.read(cx).components().iter().enumerate() {
+                    stage = stage
+                        .child(self.title(root, component, look, cx))
+                        .child(self.component(root, component, look));
+                }
+                stage.child(self.marks(cx)).child(self.zoom_bar(look, cx))
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 //! From where the canvas is seen: it has no end, and it can be nearer or farther.
 
 use gpui::{Pixels, Point, Size, point, px};
-use gpui_ve::Screen;
+use gpui_ve::{Absolute, Destination, Length, Place, Screen, Spot};
 
 /// What is left around the screen when all of it is seen.
 const MARGIN: f32 = 48.;
@@ -28,6 +28,26 @@ impl Look {
                 px((all_height - height * zoom) / 2.),
             ),
             zoom,
+        }
+    }
+
+    /// Where a point of the view is.
+    pub(super) fn point(self, at: Spot) -> Point<Pixels> {
+        self.corner + point(px(at.x as f32), px(at.y as f32)) * self.zoom
+    }
+
+    /// The place in the canvas of what has its corner here.
+    pub(super) fn on_canvas(self, corner: Point<Pixels>) -> Destination {
+        let from = corner - self.corner;
+        let length = |side: Pixels| Length::Px((f32::from(side) / self.zoom).round().into());
+        Destination {
+            container: Vec::new(),
+            index: 0,
+            place: Some(Place::Absolute(Absolute {
+                left: Some(length(from.x)),
+                top: Some(length(from.y)),
+                ..Absolute::default()
+            })),
         }
     }
 

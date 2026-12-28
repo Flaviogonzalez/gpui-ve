@@ -2,7 +2,7 @@
 
 use gpui::{AbsoluteLength, DefiniteLength, Length as GpuiLength, Rgba};
 use gpui_ve::{
-    Absolute, Cell, Color, Component, Content, Grid, Layout, Length, Node, Place, StyleValue,
+    Absolute, Cell, Color, Component, Content, Grid, Layout, Length, Node, Place, StyleValue, Text,
 };
 
 use crate::{screen, style};
@@ -13,6 +13,11 @@ pub enum Property {
     ScreenHeight,
     /// What a text says.
     Text,
+    /// The name of a component.
+    Name,
+    /// Where a component is in the canvas.
+    X,
+    Y,
     Top,
     Right,
     Bottom,
@@ -27,9 +32,17 @@ pub enum Property {
     GapY,
     Columns,
     Rows,
-    PaddingX,
-    PaddingY,
+    MarginTop,
+    MarginRight,
+    MarginBottom,
+    MarginLeft,
+    PaddingTop,
+    PaddingRight,
+    PaddingBottom,
+    PaddingLeft,
+    FontFamily,
     FontSize,
+    LineHeight,
     TextColor,
     Fill,
     Radius,
@@ -44,8 +57,16 @@ impl Property {
         Some(match self {
             Self::Width => "w",
             Self::Height => "h",
-            Self::PaddingX => "px",
-            Self::PaddingY => "py",
+            Self::MarginTop => "mt",
+            Self::MarginRight => "mr",
+            Self::MarginBottom => "mb",
+            Self::MarginLeft => "ml",
+            Self::PaddingTop => "pt",
+            Self::PaddingRight => "pr",
+            Self::PaddingBottom => "pb",
+            Self::PaddingLeft => "pl",
+            Self::FontFamily => "font_family",
+            Self::LineHeight => "line_height",
             Self::FontSize => "text_size",
             Self::TextColor => "text_color",
             Self::Fill => "bg",
@@ -61,11 +82,31 @@ impl Property {
         matches!(self, Self::TextColor | Self::Fill | Self::BorderColor)
     }
 
+    /// Any value for its method, to know what it changes.
+    pub(crate) fn like(self) -> StyleValue {
+        match self {
+            _ if self.is_color() => StyleValue::Color("#000000".into()),
+            Self::Opacity => StyleValue::Number(1.),
+            Self::FontFamily => StyleValue::Text(Text {
+                text: String::new(),
+            }),
+            _ => StyleValue::Length(Length::Px(0.)),
+        }
+    }
+
+    /// What is written in it is kept as it is.
+    pub fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Name | Self::FontFamily)
+    }
+
     /// Nothing when what is in this path doesn't say it.
     pub fn read(self, component: &Component, path: &[usize]) -> Option<String> {
         match self {
             Self::ScreenWidth => Some(screen::of(component).width.to_string()),
             Self::ScreenHeight => Some(screen::of(component).height.to_string()),
+            Self::Name => Some(component.name.clone()),
+            Self::X => Some(component.at.unwrap_or_default().x.to_string()),
+            Self::Y => Some(component.at.unwrap_or_default().y.to_string()),
             Self::Text => match component.content(path)? {
                 Content::Text(text) => Some(text.clone()),
                 _ => None,
@@ -91,7 +132,12 @@ impl Property {
         let style = style::resolve(node);
         let number = |number: Option<u16>| number.map(|number| number.to_string());
         match self {
-            Self::ScreenWidth | Self::ScreenHeight | Self::Text => None,
+            Self::ScreenWidth
+            | Self::ScreenHeight
+            | Self::Text
+            | Self::Name
+            | Self::X
+            | Self::Y => None,
             Self::Top => place.top.map(length),
             Self::Right => place.right.map(length),
             Self::Bottom => place.bottom.map(length),
@@ -106,8 +152,23 @@ impl Property {
             Self::Rows => number(grid.and_then(|grid| grid.rows)),
             Self::Width => style.size.width.map(any),
             Self::Height => style.size.height.map(any),
-            Self::PaddingX => same([style.padding.left, style.padding.right]).map(definite),
-            Self::PaddingY => same([style.padding.top, style.padding.bottom]).map(definite),
+            Self::MarginTop => style.margin.top.map(any),
+            Self::MarginRight => style.margin.right.map(any),
+            Self::MarginBottom => style.margin.bottom.map(any),
+            Self::MarginLeft => style.margin.left.map(any),
+            Self::PaddingTop => style.padding.top.map(definite),
+            Self::PaddingRight => style.padding.right.map(definite),
+            Self::PaddingBottom => style.padding.bottom.map(definite),
+            Self::PaddingLeft => style.padding.left.map(definite),
+            Self::FontFamily => style.text.font_family.map(|name| name.to_string()),
+            // Alone, a number is how many times the size of the text.
+            Self::LineHeight => style.text.line_height.map(|height| match height {
+                DefiniteLength::Fraction(times) => ((times * 100.).round() / 100.).to_string(),
+                DefiniteLength::Absolute(AbsoluteLength::Pixels(height)) => {
+                    format!("{}px", f32::from(height))
+                }
+                height => definite(height),
+            }),
             Self::FontSize => style.text.font_size.map(absolute),
             Self::Radius => {
                 let radii = style.corner_radii;
@@ -137,14 +198,10 @@ impl Property {
         let rules = node.style.iter().filter(|rule| rule.conditions.is_empty());
         let calls = rules.flat_map(|rule| &rule.apply).flat_map(|m| m.calls());
         let mut written = calls.filter_map(|(name, value)| match value {
-            Some(StyleValue::Color(color)) if Some(name) == self.method() => Some(color.clone()),
+            Some(StyleValue::Color(color)) if Some(name) == self.method() => Color::parse(color),
             _ => None,
         });
-        let text = match resolved & 0xff {
-            0xff => format!("#{:06x}", resolved >> 8),
-            _ => format!("#{resolved:08x}"),
-        };
-        Some(written.next_back().unwrap_or(text))
+        Some(color_text(written.next_back().unwrap_or(Color(resolved))))
     }
 
     /// Writes what the user typed. Nothing changes when it is not a value for this.
@@ -155,6 +212,24 @@ impl Property {
                     return None;
                 };
                 *old = text.to_owned();
+                return Some(());
+            }
+            Self::Name => {
+                // It is the one of its type in Rust.
+                let mut letters = text.chars();
+                let is_name = letters.next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && letters.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                is_name.then(|| component.name = text.to_owned())?;
+                return Some(());
+            }
+            Self::X | Self::Y => {
+                let mut at = component.at.unwrap_or_default();
+                *(if self == Self::X {
+                    &mut at.x
+                } else {
+                    &mut at.y
+                }) = text.trim().parse().ok()?;
+                component.at = Some(at);
                 return Some(());
             }
             Self::ScreenWidth | Self::ScreenHeight => {
@@ -170,42 +245,13 @@ impl Property {
             }
             _ => {}
         }
+        if self.method().is_some() {
+            return self.write_node(component.node_mut(path)?, text);
+        }
         let text = text.trim().to_lowercase();
         let text = text.as_str();
         let is_empty = text.is_empty();
         let current = component.node(path)?.clone();
-
-        if let Some(method) = self.method() {
-            let node = component.node_mut(path)?;
-            if is_empty {
-                // Any value does, because it is only to know what it changes.
-                let like = if self.is_color() {
-                    StyleValue::Color("#000000".into())
-                } else if self == Self::Opacity {
-                    StyleValue::Number(1.)
-                } else {
-                    StyleValue::Length(Length::Px(0.))
-                };
-                style::clear(node, (method, Some(like)));
-                return Some(());
-            }
-            let value = if self.is_color() {
-                let color = format!("#{}", text.trim_start_matches('#'));
-                Color::parse(&color)?;
-                StyleValue::Color(color)
-            } else if self == Self::Opacity {
-                let percent: f64 = text.trim_end_matches('%').trim().parse().ok()?;
-                let percent = percent.is_finite().then_some(percent)?;
-                StyleValue::Number(percent.clamp(0., 100.) / 100.)
-            } else {
-                let length = parse(text)?;
-                is_positive(length).then_some(())?;
-                StyleValue::Length(length)
-            };
-            style::apply(gpui::StyleRefinement::default(), method, Some(&value)).ok()?;
-            style::set(node, (method, Some(value)));
-            return Some(());
-        }
 
         let number = if is_empty || text == "auto" {
             None
@@ -278,6 +324,99 @@ impl Property {
         }
         Some(())
     }
+
+    /// The same for what is in the style of a node.
+    pub(crate) fn write_node(self, node: &mut Node, text: &str) -> Option<()> {
+        let method = self.method()?;
+        let name = text.trim();
+        let text = name.to_lowercase();
+        let text = text.as_str();
+        if text.is_empty() {
+            style::clear(node, (method, Some(self.like())));
+            return Some(());
+        }
+        let value = if self.is_color() {
+            let Color(color) = parse_color(text)?;
+            StyleValue::Color(match color & 0xff {
+                0xff => format!("#{:06x}", color >> 8),
+                _ => format!("#{color:08x}"),
+            })
+        } else if self == Self::FontFamily {
+            StyleValue::Text(Text { text: name.into() })
+        } else if self == Self::Opacity {
+            let percent: f64 = text.trim_end_matches('%').trim().parse().ok()?;
+            let percent = percent.is_finite().then_some(percent)?;
+            StyleValue::Number(percent.clamp(0., 100.) / 100.)
+        } else {
+            let length = match text.parse::<f64>() {
+                Ok(times) if self == Self::LineHeight && times.is_finite() => {
+                    Length::Relative(times)
+                }
+                _ => parse(text)?,
+            };
+            let is_margin = method.starts_with('m');
+            (is_margin || is_positive(length)).then_some(())?;
+            StyleValue::Length(length)
+        };
+        style::apply(gpui::StyleRefinement::default(), method, Some(&value)).ok()?;
+        style::set(node, (method, Some(value)));
+        Some(())
+    }
+}
+
+/// `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(51, 51, 51)` or `rgba(51, 51, 51, 0.5)`. The `#` can be
+/// missing.
+pub(crate) fn parse_color(text: &str) -> Option<Color> {
+    let text = text.trim();
+    let Some((name, numbers)) = text.split_once('(') else {
+        let digits = text.trim_start_matches('#');
+        if digits.len() == 3 {
+            let twice: String = digits.chars().flat_map(|digit| [digit, digit]).collect();
+            return Color::parse(&format!("#{twice}"));
+        }
+        return Color::parse(&format!("#{digits}"));
+    };
+    if !matches!(name.trim(), "rgb" | "rgba") {
+        return None;
+    }
+    let numbers: Vec<_> = numbers
+        .strip_suffix(')')?
+        .split(',')
+        .map(str::trim)
+        .collect();
+    let (channels, alpha) = match numbers[..] {
+        [r, g, b] => ([r, g, b], 1.),
+        [r, g, b, alpha] => {
+            let alpha: f64 = match alpha.strip_suffix('%') {
+                Some(percent) => percent.trim().parse::<f64>().ok()? / 100.,
+                None => alpha.parse().ok()?,
+            };
+            ([r, g, b], alpha)
+        }
+        _ => return None,
+    };
+    if !(0. ..=1.).contains(&alpha) {
+        return None;
+    }
+    let alpha = (alpha * 255.).round() as u32;
+    let rgb = channels.iter().try_fold(0, |all, channel| {
+        Some(all << 8 | u32::from(channel.parse::<u8>().ok()?))
+    })?;
+    Some(Color(rgb << 8 | alpha))
+}
+
+/// With its opacity only when it has one.
+fn color_text(Color(color): Color) -> String {
+    let [r, g, b, alpha] = color.to_be_bytes();
+    if alpha == 0xff {
+        return format!("#{:06x}", color >> 8);
+    }
+    // Two decimals, or three when with two it would be another one.
+    let alpha = f64::from(alpha);
+    let shorter = [100., 1000.].map(|by| (alpha / 255. * by).round() / by);
+    let is_same = (shorter[0] * 255.).round() == alpha;
+    let alpha = if is_same { shorter[0] } else { shorter[1] };
+    format!("rgba({r}, {g}, {b}, {alpha})")
 }
 
 /// The same text with its number changed, for the arrows of the keyboard.
@@ -353,4 +492,39 @@ fn same<T: PartialEq>(values: impl IntoIterator<Item = Option<T>>) -> Option<T> 
     values
         .all(|value| value.as_ref() == Some(&first))
         .then_some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_color_is_read_in_any_way_and_written_in_one() {
+        for (text, expected) in [
+            ("#2C2C3F".to_lowercase().as_str(), "#2c2c3f"),
+            ("fff", "#ffffff"),
+            ("rgb(51, 51, 51)", "#333333"),
+            ("rgba(51,51,51,1)", "#333333"),
+            ("rgba(51, 51, 51, 0.5)", "rgba(51, 51, 51, 0.5)"),
+            ("rgba(0, 0, 0, 25%)", "rgba(0, 0, 0, 0.25)"),
+            ("#00000080", "rgba(0, 0, 0, 0.5)"),
+        ] {
+            assert_eq!(color_text(parse_color(text).unwrap()), expected, "{text}");
+        }
+        for text in [
+            "",
+            "red",
+            "rgb(1, 2)",
+            "rgb(256, 0, 0)",
+            "rgba(0, 0, 0, 2)",
+            "#12345",
+        ] {
+            assert!(parse_color(text).is_none(), "{text}");
+        }
+        // Every opacity is still the same after reading what was written.
+        for alpha in 0..=255 {
+            let color = Color(0x10203000 | alpha);
+            assert_eq!(parse_color(&color_text(color)), Some(color));
+        }
+    }
 }

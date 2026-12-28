@@ -20,6 +20,12 @@ pub(crate) fn of(component: &Component) -> Screen {
     component.screen.unwrap_or(TEMPLATES[0].1)
 }
 
+/// The one of a component of the canvas. The view always has one, and the rest is as big as what
+/// is in it.
+pub(crate) fn shown(root: usize, component: &Component) -> Option<Screen> {
+    component.screen.or((root == 0).then(|| of(component)))
+}
+
 /// The name of the template with this size.
 pub(crate) fn name(screen: Screen) -> &'static str {
     let mut templates = TEMPLATES.iter();
