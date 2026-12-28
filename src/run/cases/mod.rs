@@ -32,6 +32,7 @@ cases!(
     cells,
     collections,
     convert,
+    drops,
     format,
     items,
     iterators,
@@ -50,8 +51,8 @@ cases!(
 fn followed(code: &str) -> Result<Vec<String>, String> {
     let program = program(&[("case", code)]).plain();
     let index = Index::new(&program.source);
-    let mut machine = Machine::new(&index);
     let call = syn::parse_str("crate::case::lines()").unwrap();
+    let mut machine = Machine::new(&index);
     let found = machine.eval(&call, &At::new(&NOWHERE, None));
     let found = match found.and_then(|it| machine.values(&it)) {
         Ok(Some(found)) => found,

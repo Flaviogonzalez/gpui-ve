@@ -129,6 +129,14 @@ impl<'a> Machine<'a> {
             return Ok(value);
         }
         Ok(match (before, last, &given[..]) {
+            (Some("ManuallyDrop"), "new", [value]) => {
+                self.kept.push(value.clone());
+                value.clone()
+            }
+            (_, "forget", [value]) => {
+                self.kept.push(value.clone());
+                Value::Unit
+            }
             // An array says that it is a `Vec`.
             (None, "vec", [Value::List(list)]) => Value::list(list.all()),
             (_, "type_name", []) => match generic.foreign() {

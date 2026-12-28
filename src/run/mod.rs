@@ -11,6 +11,7 @@ mod cases;
 mod compare;
 mod eval;
 mod generic;
+mod gone;
 mod index;
 mod later;
 mod native;

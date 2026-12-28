@@ -9,7 +9,7 @@ use crate::run::{
     value::{Iter, Kind, Like, Place, Value, Values, item, shared},
 };
 
-use super::{TRY, map, measure, whole};
+use super::{TRY, made, map, measure, whole};
 
 impl<'a> Machine<'a> {
     /// Something to go through a value. Through a place, it gives the places of what it has.
@@ -400,6 +400,28 @@ impl<'a> Machine<'a> {
     }
 
     /// How many are left, at least and at most.
+    /// What a function that can stop gives when it doesn't, before it is called at all.
+    fn goes_on(&mut self, by: &Value<'a>, value: Value<'a>, want: &Ty) -> Value<'a> {
+        let ends = match by {
+            Value::Closure(it) => match &it.code.output {
+                syn::ReturnType::Type(_, ty) => self.ty(ty, &it.at).foreign().map(String::from),
+                syn::ReturnType::Default => ends_in(&it.code.body),
+            },
+            _ => None,
+        };
+        let ends = want
+            .foreign()
+            .filter(|it| *it != TRY)
+            .map(String::from)
+            .or(ends);
+        match ends.as_deref() {
+            Some("Result") => Value::good(value),
+            Some("ControlFlow") => made("ControlFlow", "Continue", vec![("0".into(), value)]),
+            Some("Option") => Value::some(value),
+            _ => Value::Unknown,
+        }
+    }
+
     fn left(&self, iter: &Value<'a>) -> (usize, Option<usize>) {
         let Value::Iter(iter) = iter else {
             return (0, None);
@@ -760,7 +782,7 @@ impl<'a> Machine<'a> {
             }
             ("try_fold", [start, by]) => {
                 let mut whole = start.clone();
-                let mut last = Value::some(whole.clone());
+                let mut last = self.goes_on(by, whole.clone(), want);
                 while let Some(value) = self.next(&from)? {
                     last = self.call(by, vec![whole, value], &ANY)?.read();
                     match &last {
@@ -774,7 +796,7 @@ impl<'a> Machine<'a> {
                 last
             }
             ("try_for_each", [by]) => {
-                let mut last = Value::good(Value::Unit);
+                let mut last = self.goes_on(by, Value::Unit, want);
                 while let Some(value) = self.next(&from)? {
                     last = self.call(by, vec![value], &ANY)?.read();
                     let goes_on = match &last {
@@ -911,4 +933,46 @@ impl<'a> Machine<'a> {
             _ => return Ok(None),
         }))
     }
+}
+
+/// Which of the types that can stop is given at the end of some code, by how it is written.
+fn ends_in(code: &syn::Expr) -> Option<String> {
+    use syn::{Expr, Stmt};
+    let in_block = |it: &syn::Block| match it.stmts.last() {
+        Some(Stmt::Expr(last, None)) => ends_in(last),
+        _ => None,
+    };
+    let path = match code {
+        Expr::Block(it) => return in_block(&it.block),
+        Expr::Paren(it) => return ends_in(&it.expr),
+        Expr::If(it) => {
+            let other = || ends_in(&it.else_branch.as_ref()?.1);
+            return in_block(&it.then_branch).or_else(other);
+        }
+        Expr::Match(it) => return it.arms.iter().find_map(|it| ends_in(&it.body)),
+        Expr::Call(it) => match &*it.func {
+            Expr::Path(it) => &it.path,
+            _ => return None,
+        },
+        Expr::Path(it) => &it.path,
+        Expr::MethodCall(it) => {
+            let name = it.method.to_string();
+            return match name.as_str() {
+                "ok_or" | "ok_or_else" | "map_err" => Some("Result".into()),
+                "ok" | "then" | "then_some" => Some("Option".into()),
+                name if name.starts_with("checked_") => Some("Option".into()),
+                "map" | "and_then" | "filter" | "or_else" => ends_in(&it.receiver),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    let last = path.segments.last()?.ident.to_string();
+    let ty = match last.as_str() {
+        "Some" | "None" => "Option",
+        "Ok" | "Err" => "Result",
+        "Continue" | "Break" => "ControlFlow",
+        _ => return None,
+    };
+    Some(ty.into())
 }

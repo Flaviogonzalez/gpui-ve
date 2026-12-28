@@ -12,6 +12,7 @@ use syn::{BinOp, Expr, Lit, Member, Pat, RangeLimits, Stmt, UnOp};
 
 use super::{
     call::type_of,
+    gone::takes_all,
     index::Index,
     later::{Found, Rest},
     native,
@@ -45,6 +46,10 @@ pub struct Machine<'a> {
     pub(super) constants: HashMap<(*const Expr, Option<Rc<Ty>>), Shared<Value<'a>>>,
     /// What the types of the `let`s are, by how they are used after.
     pub(super) later: HashMap<*const Pat, Found>,
+    /// What nobody has any more, before its `drop` is followed.
+    pub(super) gone: Shared<Values<'a>>,
+    /// What is never let go.
+    pub(super) kept: Values<'a>,
     pub(super) steps: usize,
     pub(super) depth: usize,
 }
@@ -57,6 +62,8 @@ impl<'a> Machine<'a> {
             notes: BTreeSet::new(),
             constants: HashMap::new(),
             later: HashMap::new(),
+            gone: Shared::default(),
+            kept: Vec::new(),
             steps: 0,
             depth: 0,
         }
@@ -78,10 +85,11 @@ impl<'a> Machine<'a> {
     /// What goes to another place. What is copied there doesn't change with the one it was.
     pub fn value(&mut self, expression: &'a Expr, at: &At<'a>, want: &Ty) -> Result<'a> {
         let value = self.eval_as(expression, at, want)?;
-        Ok(match is_place(expression) {
-            true => self.moved(&value),
-            false => value,
-        })
+        if !is_place(expression) {
+            return Ok(value);
+        }
+        self.moves_out(expression, &value, at)?;
+        Ok(self.moved(&value))
     }
 
     /// The same, already with its type.
@@ -96,7 +104,13 @@ impl<'a> Machine<'a> {
             Expr::Paren(it) => self.eval_as(&it.expr, at, want)?,
             Expr::Group(it) => self.eval_as(&it.expr, at, want)?,
             Expr::Reference(it) if it.mutability.is_some() => self.place(&it.expr, at)?,
-            Expr::Reference(it) => self.eval_as(&it.expr, at, want)?,
+            Expr::Reference(it) => match self.eval_as(&it.expr, at, want)? {
+                // It is not one more that has it.
+                Value::Counted(_) if self.index.counts && is_place(&it.expr) => {
+                    self.place(&it.expr, at)?
+                }
+                value => value,
+            },
             Expr::Lit(it) => literal(&it.lit, want),
             Expr::Path(it) => self.path(it, at, want)?,
             Expr::Field(it) => {
@@ -127,7 +141,8 @@ impl<'a> Machine<'a> {
                 let inside = at.inside();
                 // What is not known is not there: it is what a component looks like at rest.
                 if self.condition(&it.cond, &inside, Some((&it.then_branch, want)))? == Some(true) {
-                    self.block(&it.then_branch, &inside, want)?
+                    let value = self.block(&it.then_branch, &inside, want);
+                    self.leave(&inside, value)?
                 } else {
                     match &it.else_branch {
                         Some((_, other)) => self.value(other, at, want)?,
@@ -228,7 +243,9 @@ impl<'a> Machine<'a> {
                 while let Some(value) = self.next(&values)? {
                     let inside = at.inside();
                     self.fits(&it.pat, &value, &inside)?;
-                    if self.turn(&it.body, &inside, &it.label)?.is_some() {
+                    drop(value);
+                    let turn = self.turn(&it.body, &inside, &it.label);
+                    if self.leave(&inside, turn)?.is_some() {
                         break;
                     }
                 }
@@ -265,6 +282,9 @@ impl<'a> Machine<'a> {
         syn::visit::Visit::visit_expr(&mut names, &code.body);
         for name in names.0 {
             if let Some(value) = at.get(&name) {
+                if self.index.counts {
+                    self.leaves(&name, &value, at);
+                }
                 inside.bind(name, self.moved(&value));
             }
         }
@@ -508,21 +528,26 @@ impl<'a> Machine<'a> {
 
     pub fn block(&mut self, block: &'a syn::Block, at: &At<'a>, want: &Ty) -> Result<'a> {
         let at = at.inside();
+        let value = self.statements(block, &at, want);
+        self.leave(&at, value)
+    }
+
+    fn statements(&mut self, block: &'a syn::Block, at: &At<'a>, want: &Ty) -> Result<'a> {
         let mut last = Value::Unit;
         for (index, statement) in block.stmts.iter().enumerate() {
             last = Value::Unit;
             match statement {
                 Stmt::Local(local) => {
                     let ty = match &local.pat {
-                        Pat::Type(pattern) => self.ty(&pattern.ty, &at),
+                        Pat::Type(pattern) => self.ty(&pattern.ty, at),
                         _ => ANY.clone(),
                     };
                     let Some(init) = &local.init else {
-                        self.declare(&local.pat, &at);
+                        self.declare(&local.pat, at);
                         continue;
                     };
                     let said = match ty.is_any() {
-                        true => self.known(&init.expr, &at),
+                        true => self.known(&init.expr, at),
                         false => ty.clone(),
                     };
                     let ty = match self.is_whole(&said) {
@@ -530,32 +555,36 @@ impl<'a> Machine<'a> {
                         false => said.clone().with(self.later(
                             &local.pat,
                             Rest::Statements(&block.stmts[index + 1..]),
-                            &at,
+                            at,
                             want,
                         )),
                     };
-                    let mut value = self.typed_value(&init.expr, &at, &ty)?;
+                    let mut value = self.typed_value(&init.expr, at, &ty)?;
                     if native::has_ref(&local.pat) && !matches!(value, Value::Place(_)) {
-                        value = self.place(&init.expr, &at)?;
+                        value = self.place(&init.expr, at)?;
                     }
-                    let fits = self.fits(&local.pat, &value, &at)?;
+                    let fits = self.fits(&local.pat, &value, at)?;
                     if let Pat::Ident(it) = &local.pat {
+                        if self.gives_own(&init.expr, at) {
+                            at.own(&it.ident.to_string());
+                        }
                         at.say(&it.ident.to_string(), &said.with(ty));
                     }
                     if let Some((_, other)) = &init.diverge
                         && fits != Some(true)
                     {
-                        self.eval(other, &at)?;
+                        self.eval(other, at)?;
                     }
                 }
                 Stmt::Expr(expression, None) => {
-                    last = self.value(expression, &at, want)?;
+                    last = self.value(expression, at, want)?;
                 }
                 Stmt::Expr(expression, Some(_)) => {
-                    self.eval(expression, &at)?;
+                    self.eval(expression, at)?;
                 }
                 Stmt::Item(_) | Stmt::Macro(_) => {}
             }
+            self.sweep()?;
         }
         Ok(last)
     }
@@ -592,7 +621,12 @@ impl<'a> Machine<'a> {
                 if native::has_ref(&it.pat) && is_place(&it.expr) {
                     value = self.place(&it.expr, at)?;
                 }
-                self.fits(&it.pat, &value, at)
+                let is_owner = takes_all(&it.pat) && self.is_owner(&it.expr, &value, at);
+                let fits = self.fits(&it.pat, &value, at)?;
+                if is_owner && fits == Some(true) {
+                    self.empties(&it.expr, at)?;
+                }
+                Ok(fits)
             }
             Expr::Binary(it) if matches!(it.op, BinOp::And(_)) => {
                 match self.condition(&it.left, at, then)? {
@@ -620,6 +654,7 @@ impl<'a> Machine<'a> {
         if is_place(&it.expr) && it.arms.iter().any(|arm| native::has_ref(&arm.pat)) {
             value = self.place(&it.expr, at)?;
         }
+        let is_owner = self.is_owner(&it.expr, &value, at);
         for arm in &it.arms {
             let inside = at.inside();
             if self.fits(&arm.pat, &value, &inside)? != Some(true) {
@@ -630,7 +665,13 @@ impl<'a> Machine<'a> {
             {
                 continue;
             }
-            return self.value(&arm.body, &inside, want);
+            if is_owner && takes_all(&arm.pat) {
+                self.empties(&it.expr, at)?;
+            }
+            // It is of who takes it, and not of the `match`.
+            drop(value);
+            let value = self.value(&arm.body, &inside, want);
+            return self.leave(&inside, value);
         }
         Ok(Value::Unknown)
     }

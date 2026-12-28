@@ -4,7 +4,7 @@
 //! nothing can change while they are there.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::VecDeque,
     rc::{Rc, Weak},
     time::Duration,
@@ -206,6 +206,20 @@ pub struct Struct<'a> {
     pub ty: Ty,
     /// In the order they are declared.
     pub fields: RefCell<Fields<'a>>,
+    /// Where it goes when nobody has it any more, if it has something to do then.
+    pub gone: Gone<'a>,
+}
+
+/// The ones that nobody has any more, and whose `drop` has not been followed yet.
+pub type Gone<'a> = OnceCell<Shared<Values<'a>>>;
+
+impl Drop for Struct<'_> {
+    fn drop(&mut self) {
+        if let Some(gone) = self.gone.take() {
+            let it = Value::structure(std::mem::take(&mut self.ty), self.fields.take());
+            gone.borrow_mut().push(it);
+        }
+    }
 }
 
 pub type Fields<'a> = Vec<(String, Value<'a>)>;
@@ -216,6 +230,22 @@ pub struct Variant<'a> {
     /// Which one of the `enum` it is.
     pub index: usize,
     pub fields: Fields<'a>,
+    pub gone: Gone<'a>,
+}
+
+impl Drop for Variant<'_> {
+    fn drop(&mut self) {
+        if let Some(gone) = self.gone.take() {
+            let it = Value::Variant(Rc::new(Variant {
+                ty: std::mem::take(&mut self.ty),
+                name: std::mem::take(&mut self.name),
+                index: self.index,
+                fields: std::mem::take(&mut self.fields),
+                gone: Gone::new(),
+            }));
+            gone.borrow_mut().push(it);
+        }
+    }
 }
 
 pub struct Closure<'a> {
@@ -274,6 +304,8 @@ struct Local<'a> {
     value: Shared<Value<'a>>,
     /// If the code says it.
     ty: Rc<Ty>,
+    /// An `Rc` that is not a reference to one.
+    is_own: bool,
 }
 
 #[derive(Default)]
@@ -319,6 +351,7 @@ impl<'a> At<'a> {
             name,
             value: shared(value),
             ty: Rc::default(),
+            is_own: false,
         });
     }
 
@@ -328,6 +361,33 @@ impl<'a> At<'a> {
         if let Some(last) = names.last_mut().filter(|it| it.name == name) {
             last.ty = Rc::new(ty.clone());
         }
+    }
+
+    /// Whether one of the names of this same scope is like that.
+    pub fn any(&self, mut is: impl FnMut(&Value<'a>) -> bool) -> bool {
+        let names = self.scope.names.borrow();
+        names.iter().any(|it| is(&it.value.borrow()))
+    }
+
+    /// The last name is an owner of what it has, and not a reference to it.
+    pub fn own(&self, name: &str) {
+        let mut names = self.scope.names.borrow_mut();
+        if let Some(last) = names.last_mut().filter(|it| it.name == name) {
+            last.is_own = true;
+        }
+    }
+
+    pub fn is_own(&self, name: &str) -> bool {
+        self.local(name, |it| it.is_own).unwrap_or(false)
+    }
+
+    /// Takes the last name out, unless someone can still ask for it.
+    pub fn leave(&self) -> Option<Value<'a>> {
+        if Rc::strong_count(&self.scope) > 1 {
+            return None;
+        }
+        let last = self.scope.names.borrow_mut().pop()?;
+        Some(last.value.replace(Value::Unknown))
     }
 
     fn local<T>(&self, name: &str, get: impl Fn(&Local<'a>) -> T) -> Option<T> {
@@ -361,6 +421,10 @@ impl<'a> At<'a> {
 }
 
 impl<'a> List<'a> {
+    pub fn any(&self, is: impl FnMut(&Value<'a>) -> bool) -> bool {
+        self.values.borrow().iter().any(is)
+    }
+
     pub fn new(kind: Kind, values: Values<'a>) -> Rc<Self> {
         Rc::new(Self {
             kind,
@@ -621,6 +685,7 @@ impl<'a> Value<'a> {
         Self::Struct(Rc::new(Struct {
             ty,
             fields: RefCell::new(fields),
+            gone: Gone::new(),
         }))
     }
 
@@ -700,6 +765,7 @@ impl<'a> Value<'a> {
                     name: it.name.clone(),
                     index: it.index,
                     fields,
+                    gone: Gone::new(),
                 }))
             }
             _ => self.clone(),
@@ -756,6 +822,7 @@ impl<'a> Value<'a> {
                 name: value.name.clone(),
                 index: value.index,
                 fields: fields(&value.fields),
+                gone: Gone::new(),
             })),
             Self::Cell(cell) => Self::cell(cell.ty, cell.value.borrow().copy()),
             Self::Iter(iter) => Self::iter(iter.borrow().copy()),
