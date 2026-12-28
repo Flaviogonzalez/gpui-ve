@@ -19,7 +19,6 @@ fn is_same(one: &Ty, other: &Ty) -> bool {
     // They are the same value here.
     let name = |ty: &Ty| match ty.foreign() {
         Some("Arc") => Some("Rc".to_owned()),
-        Some("VecDeque" | "LinkedList") => Some("Vec".to_owned()),
         name => name.map(ToOwned::to_owned),
     };
     match (name(one), name(other)) {

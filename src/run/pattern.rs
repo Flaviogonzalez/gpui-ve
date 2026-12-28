@@ -258,13 +258,13 @@ impl<'a> Machine<'a> {
 
 /// One of the values inside, by its place when the whole is one.
 fn part<'a>(value: &Value<'a>, index: usize) -> Value<'a> {
-    let inside = value.open().part(index).unwrap_or(Value::Unknown);
+    let inside = value.shell().part(index).unwrap_or(Value::Unknown);
     match (&inside, value) {
         (Value::Place(_), _) => inside,
         (_, Value::Place(place)) => match place.read() {
             // Its place is in what is behind.
             read @ (Value::Counted(_) | Value::Cell(_)) => {
-                read.open().part(index).unwrap_or(Value::Unknown)
+                read.shell().part(index).unwrap_or(Value::Unknown)
             }
             _ => value.place_of(index).unwrap_or(inside),
         },

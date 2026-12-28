@@ -62,7 +62,25 @@ impl<'a> Machine<'a> {
         name: &str,
         given: &[Value<'a>],
     ) -> Result<'a, Option<Value<'a>>> {
+        // The one of a `peek_mut` could have changed.
+        if let [.., before, last] = &list.all()[..]
+            && self.compare(before, last)? == Some(Ordering::Greater)
+        {
+            let last = list.change(Vec::pop).unwrap_or(Value::Unknown);
+            self.heap_method(list, "push", &[last])?;
+        }
         Ok(Some(match (name, given) {
+            ("peek_mut", []) => {
+                Value::option(list.len().checked_sub(1).map(|index| item(list, index)))
+            }
+            ("append", [other]) => {
+                if let Value::List(other) = other.read() {
+                    for value in other.change(std::mem::take) {
+                        self.heap_method(list, "push", &[value])?;
+                    }
+                }
+                Value::Unit
+            }
             ("push", [value]) => {
                 let found = self.search(&list.all(), |machine, it| machine.compare(it, value))?;
                 let index = found.unwrap_or_else(|index| index);
@@ -279,6 +297,27 @@ impl<'a> Machine<'a> {
                 list.change(|all| all.insert(index, value));
                 Value::Unit
             }
+            // A `VecDeque` doesn't stop.
+            ("remove", [_]) if list.kind == Kind::Ring => Value::option(
+                count
+                    .filter(|it| *it < size)
+                    .map(|index| list.change(|all| all.remove(index))),
+            ),
+            ("swap_remove_back" | "swap_remove_front", [_]) => {
+                let index = count.filter(|it| *it < size);
+                Value::option(index.map(|index| {
+                    list.change(|all| {
+                        let end = if name.ends_with("back") { size - 1 } else { 0 };
+                        all.swap(index, end);
+                        all.remove(end)
+                    })
+                }))
+            }
+            ("range" | "range_mut", [range]) => {
+                let (start, end) = self.bounds_of(range, size)?;
+                Value::items((start..end).map(one))
+            }
+            ("drain", []) => Value::items(list.change(std::mem::take)),
             ("remove", [_]) => {
                 let index = count.filter(|it| *it < size).ok_or_else(out)?;
                 list.change(|all| all.remove(index))
@@ -369,7 +408,7 @@ impl<'a> Machine<'a> {
             }
             ("split_off", [_]) => {
                 let index = count.filter(|it| *it <= size).ok_or_else(out)?;
-                Value::list(list.change(|all| all.split_off(index)))
+                Value::of_kind(list.kind, list.change(|all| all.split_off(index)))
             }
             ("swap", [_, other]) => {
                 let other = other.count().filter(|it| *it < size).ok_or_else(out)?;
@@ -588,6 +627,24 @@ impl<'a> Machine<'a> {
                 }
                 Value::of_kind(Kind::Array, mapped)
             }
+            // The parts that are a text, each with what is not one after it.
+            ("utf8_chunks", []) => {
+                let Some(all) = super::bytes(&list.all()) else {
+                    return Ok(None);
+                };
+                let chunks = all.utf8_chunks().map(|it| {
+                    let rest = it.invalid().iter();
+                    let rest = rest.map(|it| Value::Integer((*it).into(), Whole::U8));
+                    Value::structure(
+                        Ty::of_std("str", "Utf8Chunk"),
+                        vec![
+                            ("valid".to_owned(), Value::str(it.valid())),
+                            ("invalid".to_owned(), Value::list(rest)),
+                        ],
+                    )
+                });
+                Value::items(chunks)
+            }
             ("each_ref", []) => Value::List(list.clone()),
             ("escape_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase", []) => {
                 let Some(mut all) = super::bytes(&list.all()) else {
@@ -693,6 +750,35 @@ impl<'a> Machine<'a> {
             }
             ("first_key_value" | "last_key_value", []) => {
                 Value::option(at(end(name.starts_with("first"))).map(pair))
+            }
+            ("split_off", [key]) => {
+                let mut index = 0;
+                for (one, _) in entries() {
+                    if self.compare(&one, key)? != Some(Ordering::Less) {
+                        break;
+                    }
+                    index += 1;
+                }
+                let more = map.borrow_mut().entries.split_off(index);
+                let is_sorted = map.borrow().is_sorted;
+                let other = super::map(is_sorted);
+                if let Value::Map(other) = &other {
+                    other.borrow_mut().entries = more;
+                }
+                other
+            }
+            ("first_entry" | "last_entry", []) => {
+                let key = at(end(name.starts_with("first")));
+                match key {
+                    Some((key, _)) => {
+                        let entry = self.map_method(map, "entry", &[key])?;
+                        Value::option(entry.map(|it| match it {
+                            Value::Variant(it) => it.fields[0].1.clone(),
+                            it => it,
+                        }))
+                    }
+                    None => Value::Option(None),
+                }
             }
             ("entry", [key]) => {
                 let is_there = self.find_key(map, key)?.is_some();

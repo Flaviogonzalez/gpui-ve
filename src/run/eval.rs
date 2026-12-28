@@ -652,7 +652,11 @@ impl<'a> Machine<'a> {
                 let index = name.parse().unwrap_or(usize::MAX);
                 match values.get(index) {
                     Some(value @ Value::Place(_)) => value.clone(),
-                    _ => base.place_of(index).unwrap_or(Value::Unknown),
+                    // One that nobody has gives what is in it.
+                    there => match base.place_of(index) {
+                        Some(place) => place,
+                        None => there.cloned().unwrap_or(Value::Unknown),
+                    },
                 }
             }
             _ => self.field(base, name)?,
@@ -1407,6 +1411,12 @@ pub fn literal<'a>(literal: &Lit, want: &Ty) -> Value<'a> {
             let bytes = it.value().into_iter();
             let bytes = bytes.map(|it| Value::Integer(it.into(), Whole::U8));
             Value::of_kind(Kind::Array, bytes)
+        }
+        Lit::CStr(it) => {
+            let bytes = it.value().to_bytes().to_vec().into_iter();
+            let bytes = bytes.map(|it| Value::Integer(it.into(), Whole::U8));
+            let ty = Ty::of_std("ffi", "CStr");
+            Value::structure(ty, vec![("bytes".to_owned(), Value::list(bytes))])
         }
         Lit::Char(it) => Value::Char(it.value()),
         Lit::Byte(it) => Value::Integer(it.value().into(), Whole::U8),

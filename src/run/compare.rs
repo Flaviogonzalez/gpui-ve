@@ -1,11 +1,11 @@
 //! Whether values are the same, and which one goes before, as Rust derives it or as the code
 //! writes it.
 
-use std::{cmp::Ordering, rc::Rc};
+use std::{cmp::Ordering, path::Path, rc::Rc};
 
 use super::{
     eval::{Machine, Result, each_length},
-    native::{measure, order_of},
+    native::{measure, order_of, path_text},
     ty::ANY,
     value::{Kind, Map, Shared, Value, Values, Variant},
 };
@@ -14,6 +14,9 @@ use crate::Length;
 impl<'a> Machine<'a> {
     /// Nothing when it can't be known, or when there is no order.
     pub fn compare(&mut self, one: &Value<'a>, other: &Value<'a>) -> Result<'a, Option<Ordering>> {
+        if let Some(order) = paths_order(one, other) {
+            return Ok(Some(order));
+        }
         let (one, other) = (one.open(), other.open());
         if one.ty().is_some() {
             for name in ["cmp", "partial_cmp"] {
@@ -103,6 +106,9 @@ impl<'a> Machine<'a> {
 
     /// Nothing when it can't be known.
     pub fn equals(&mut self, one: &Value<'a>, other: &Value<'a>) -> Result<'a, Option<bool>> {
+        if let Some(order) = paths_order(one, other) {
+            return Ok(Some(order == Ordering::Equal));
+        }
         let (one, other) = (one.open(), other.open());
         for (one, other) in [(&one, &other), (&other, &one)] {
             if one.ty().is_some()
@@ -330,4 +336,14 @@ impl<'a> Machine<'a> {
 
 fn values_of<'a>(it: &Rc<Variant<'a>>) -> Values<'a> {
     it.fields.iter().map(|field| field.1.clone()).collect()
+}
+
+/// Paths go by their parts, and not by how they are written.
+fn paths_order(one: &Value, other: &Value) -> Option<Ordering> {
+    let is_path = |it: &Value| matches!(it.shell(), Value::Variant(it) if it.ty.is("PathBuf"));
+    if !is_path(one) && !is_path(other) {
+        return None;
+    }
+    let (one, other) = (path_text(one), path_text(other));
+    Some(Path::new(&one).cmp(Path::new(&other)))
 }

@@ -1,14 +1,15 @@
-//! What is only a text for who sees it, and can do something else: paths and addresses.
+//! What is only a text for who sees it, and can do something else: paths, and the texts of the
+//! system.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
     rc::Rc,
 };
 
 use crate::run::{
-    ty::Whole,
-    value::{Kind, Place, Value},
+    ty::Ty,
+    value::{Gone, Place, Value, Variant},
 };
 
 use super::{made, text_of};
@@ -18,27 +19,86 @@ pub fn path<'a>(text: impl AsRef<Path>) -> Value<'a> {
     made("PathBuf", "PathBuf", vec![("0".into(), text)])
 }
 
+/// One of the parts of a path.
+fn component<'a>(it: Component) -> Value<'a> {
+    let (name, index) = match it {
+        Component::Prefix(_) => ("Prefix", 0),
+        Component::RootDir => ("RootDir", 1),
+        Component::CurDir => ("CurDir", 2),
+        Component::ParentDir => ("ParentDir", 3),
+        Component::Normal(_) => ("Normal", 4),
+    };
+    let text = os(it.as_os_str());
+    let is_with = matches!(it, Component::Prefix(_) | Component::Normal(_));
+    let fields = is_with.then(|| ("0".to_owned(), text));
+    Value::Variant(Rc::new(Variant {
+        ty: Ty::new("Component", Vec::new()),
+        name: name.to_owned(),
+        index,
+        fields: fields.into_iter().collect(),
+        gone: Gone::new(),
+    }))
+}
+
+/// The text of what can be a path.
+pub fn path_text(value: &Value) -> String {
+    match value.open() {
+        Value::Variant(it) if it.ty.is("Component") => match (&*it.name, it.fields.first()) {
+            (_, Some((_, text))) => text_of(text),
+            ("RootDir", _) => std::path::MAIN_SEPARATOR_STR.to_owned(),
+            ("ParentDir", _) => "..".to_owned(),
+            _ => ".".to_owned(),
+        },
+        value => text_of(&value),
+    }
+}
+
+fn os<'a>(text: &OsStr) -> Value<'a> {
+    Value::text_as(text.to_string_lossy(), "OsStr")
+}
+
+/// What was not changed.
+fn borrowed<'a>(value: Value<'a>) -> Value<'a> {
+    made("Cow", "Borrowed", vec![("0".into(), value)])
+}
+
+/// What only a text of the system has.
+pub fn os_method<'a>(text: &str, name: &str) -> Option<Value<'a>> {
+    Some(match name {
+        "into_string" => Value::good(Value::text(text)),
+        "to_str" => Value::some(Value::str(text)),
+        "to_string_lossy" => borrowed(Value::str(text)),
+        "display" => Value::str(text),
+        "to_os_string" | "to_owned" | "into_os_string" | "clone" => {
+            Value::text_as(text, "OsString")
+        }
+        "as_os_str" => Value::text_as(text, "OsStr"),
+        _ => return None,
+    })
+}
+
 pub fn path_method<'a>(text: &str, name: &str, given: &[Value<'a>]) -> Option<Value<'a>> {
     let here = Path::new(text);
-    let part = |it: Option<&std::ffi::OsStr>| {
-        Some(Value::option(
-            it.map(|it| Value::text(it.to_string_lossy())),
-        ))
-    };
-    let other = given.first().map(text_of).unwrap_or_default();
+    let part = |it: Option<&OsStr>| Some(Value::option(it.map(os)));
+    let other = given.first().map(path_text).unwrap_or_default();
     match (name, given) {
         ("file_name", []) => part(here.file_name()),
         ("extension", []) => part(here.extension()),
         ("file_stem", []) => part(here.file_stem()),
         ("parent", []) => Some(Value::option(here.parent().map(path))),
         ("ancestors", []) => Some(Value::items(here.ancestors().map(path))),
-        ("components" | "iter", []) => {
-            let parts = here.components().map(|it| it.as_os_str().to_string_lossy());
-            Some(Value::items(parts.map(Value::text)))
+        ("components", []) => Some(Value::items(here.components().map(component))),
+        ("iter" | "into_iter", []) => Some(Value::items(here.iter().map(os))),
+        ("to_str" | "display" | "to_string_lossy" | "as_os_str" | "into_os_string", []) => {
+            os_method(text, name)
         }
-        ("to_str", []) => Some(Value::some(Value::text(text))),
-        ("display" | "to_string_lossy" | "as_os_str" | "into_os_string", []) => {
-            Some(Value::text(text))
+        ("has_root", []) => Some(Value::Bool(here.has_root())),
+        ("with_added_extension", [_]) => {
+            let mut it = here.file_name()?.to_os_string();
+            if !other.is_empty() {
+                it.push(format!(".{other}"));
+            }
+            Some(path(here.with_file_name(it)))
         }
         ("to_path_buf" | "as_path" | "clone" | "to_owned", []) => Some(path(here)),
         ("join", [_]) => Some(path(here.join(other))),
@@ -68,7 +128,7 @@ pub fn change_path<'a>(
     given: &[Value<'a>],
 ) -> Option<Value<'a>> {
     let mut here = PathBuf::from(text);
-    let other = given.first().map(text_of).unwrap_or_default();
+    let other = given.first().map(path_text).unwrap_or_default();
     let gives = match name {
         "push" => {
             here.push(other);
@@ -84,86 +144,4 @@ pub fn change_path<'a>(
     };
     place.write(path(here));
     Some(gives)
-}
-
-fn address<'a>(address: IpAddr) -> Value<'a> {
-    let ty = if address.is_ipv4() {
-        "Ipv4Addr"
-    } else {
-        "Ipv6Addr"
-    };
-    made(
-        ty,
-        "Address",
-        vec![("text".into(), Value::text(address.to_string()))],
-    )
-}
-
-pub fn parsed_address<'a>(text: &str, ty: &str) -> Option<Value<'a>> {
-    let found = match ty {
-        "Ipv4Addr" => text.parse::<Ipv4Addr>().map(IpAddr::V4),
-        "Ipv6Addr" => text.parse::<Ipv6Addr>().map(IpAddr::V6),
-        "IpAddr" => text.parse::<IpAddr>(),
-        _ => return None,
-    };
-    Some(match found {
-        Ok(found) => Value::good(address(found)),
-        Err(error) => Value::error(super::format::fault(
-            "AddrParseError",
-            "",
-            &error.to_string(),
-        )),
-    })
-}
-
-pub fn address_constant<'a>(of: Option<&str>, name: &str) -> Option<Value<'a>> {
-    Some(address(match (of?, name) {
-        ("Ipv4Addr", "LOCALHOST") => Ipv4Addr::LOCALHOST.into(),
-        ("Ipv4Addr", "UNSPECIFIED") => Ipv4Addr::UNSPECIFIED.into(),
-        ("Ipv4Addr", "BROADCAST") => Ipv4Addr::BROADCAST.into(),
-        ("Ipv6Addr", "LOCALHOST") => Ipv6Addr::LOCALHOST.into(),
-        ("Ipv6Addr", "UNSPECIFIED") => Ipv6Addr::UNSPECIFIED.into(),
-        _ => return None,
-    }))
-}
-
-pub fn address_function<'a>(of: &str, name: &str, given: &[Value<'a>]) -> Option<Value<'a>> {
-    let parts: Option<Vec<_>> = given.iter().map(|it| it.whole()?.try_into().ok()).collect();
-    match (of, name, &parts?[..]) {
-        ("Ipv4Addr", "new", [a, b, c, d]) => {
-            let part = |it: &u16| *it as u8;
-            Some(address(
-                Ipv4Addr::new(part(a), part(b), part(c), part(d)).into(),
-            ))
-        }
-        ("Ipv6Addr", "new", parts) => {
-            let parts: [u16; 8] = parts.try_into().ok()?;
-            Some(address(Ipv6Addr::from(parts).into()))
-        }
-        _ => None,
-    }
-}
-
-pub fn address_method<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
-    let Value::Variant(it) = value else {
-        return None;
-    };
-    let address: IpAddr = text_of(&it.fields.first()?.1).parse().ok()?;
-    let bytes = |bytes: &[u8]| {
-        let bytes = bytes
-            .iter()
-            .map(|it| Value::Integer((*it).into(), Whole::U8));
-        Value::of_kind(Kind::Array, bytes.collect::<Vec<_>>())
-    };
-    Some(match (name, address) {
-        ("octets", IpAddr::V4(it)) => bytes(&it.octets()),
-        ("octets", IpAddr::V6(it)) => bytes(&it.octets()),
-        ("is_private", IpAddr::V4(it)) => Value::Bool(it.is_private()),
-        ("is_loopback", it) => Value::Bool(it.is_loopback()),
-        ("is_unspecified", it) => Value::Bool(it.is_unspecified()),
-        ("is_multicast", it) => Value::Bool(it.is_multicast()),
-        ("is_ipv4", it) => Value::Bool(it.is_ipv4()),
-        ("is_ipv6", it) => Value::Bool(it.is_ipv6()),
-        _ => return None,
-    })
 }

@@ -114,7 +114,7 @@ impl<'a> Machine<'a> {
             if let Some(text) = fault_text(&value) {
                 return Ok(Some(pad(text, spec, false)));
             }
-            return self.written_by(&value, "Display", spec);
+            return self.written_by(&value, trait_of(&spec.how), spec);
         }
         Ok(match &value {
             Value::Text(text) => Some(pad(cut(text, spec), spec, false)),
@@ -139,6 +139,26 @@ impl<'a> Machine<'a> {
             },
             _ => None,
         })
+    }
+
+    /// `fmt::Display::fmt(&value, f)`, of something that the code doesn't write.
+    pub fn told_to(
+        &mut self,
+        value: &Value<'a>,
+        formatter: &super::Shared<Formatter>,
+        of: Option<&str>,
+    ) -> Result<'a, Value<'a>> {
+        let mut spec = formatter.borrow().spec.clone();
+        if let Some(of) = of {
+            let hows = ["?", "x", "X", "b", "o", "e", "E", "p", ""];
+            let how = hows.into_iter().find(|it| trait_of(it) == of);
+            if how != Some("?") || !spec.how.ends_with('?') {
+                spec.how = how.unwrap_or_default().to_owned();
+            }
+        }
+        let text = self.shown(value, &spec)?;
+        formatter.borrow_mut().text += &text.unwrap_or(UNKNOWN.to_string());
+        Ok(Value::good(Value::Unit))
     }
 
     /// Through the `fmt` that the code has.
@@ -651,4 +671,19 @@ fn fault_debug(value: &Value) -> Option<String> {
         "Address" => fault_text(value)?,
         kind => format!("{ty} {{ kind: {kind} }}"),
     })
+}
+
+/// Which trait writes what is asked as `{:x}`.
+fn trait_of(how: &str) -> &'static str {
+    match how {
+        "x" => "LowerHex",
+        "X" => "UpperHex",
+        "b" => "Binary",
+        "o" => "Octal",
+        "e" => "LowerExp",
+        "E" => "UpperExp",
+        "p" => "Pointer",
+        it if it.ends_with('?') => "Debug",
+        _ => "Display",
+    }
 }

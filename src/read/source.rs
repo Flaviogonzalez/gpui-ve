@@ -16,6 +16,14 @@ use syn::{
 
 use super::macros::Macros;
 
+/// What `run/std/mod.rs` says.
+const STD: [(&str, &str); 4] = [
+    ("ffi", include_str!("../run/std/ffi.rs")),
+    ("net", include_str!("../run/std/net.rs")),
+    ("num", include_str!("../run/std/num.rs")),
+    ("str", include_str!("../run/std/str.rs")),
+];
+
 /// The path of a name, with its module: `components::button::Button`.
 pub type Name = Vec<String>;
 
@@ -123,6 +131,20 @@ impl Source {
     pub fn add_crate(&mut self, name: &str, root: &Path) -> io::Result<()> {
         self.crates.insert(name.to_owned());
         self.add_file(vec![name.to_owned()], root)
+    }
+
+    /// The part of the standard library that is followed as any other code.
+    pub fn add_std(&mut self) {
+        let mut own = Self::default();
+        for (name, code) in STD {
+            let parsed = syn::parse_file(code).expect("it is Rust");
+            own.add(vec!["std".to_owned(), name.to_owned()], parsed.items);
+        }
+        own.expand();
+        own.modules.remove(&Vec::new());
+        self.crates.insert("std".to_owned());
+        self.modules.entry(vec!["std".to_owned()]).or_default();
+        self.modules.extend(own.modules);
     }
 
     /// The crate a module is in, as the start of its path. The catalog has none.

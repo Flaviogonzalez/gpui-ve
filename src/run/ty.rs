@@ -38,6 +38,14 @@ impl Ty {
         }
     }
 
+    /// One of the part of the standard library that is written in `run/std`.
+    pub fn of_std(module: &str, name: &str) -> Self {
+        Self {
+            name: ["std", module, name].map(str::to_owned).to_vec(),
+            args: Vec::new(),
+        }
+    }
+
     pub fn is_any(&self) -> bool {
         self.name.is_empty()
     }

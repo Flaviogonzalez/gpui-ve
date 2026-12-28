@@ -1550,7 +1550,7 @@ impl<'a> Machine<'a> {
         if to.is("Cow") && !matches!(value.read(), Value::Variant(it) if it.ty.is("Cow")) {
             let is_own = match value.open() {
                 Value::Text(it) => it.ty != "str",
-                Value::List(it) => it.kind == Kind::Vec,
+                Value::List(it) => it.kind.grows(),
                 _ => true,
             };
             let name = if is_own { "Owned" } else { "Borrowed" };
@@ -1741,7 +1741,7 @@ impl<'a> Machine<'a> {
         if self.index.structure(&ty.name).is_none() {
             let inside = ty.arg(0).clone();
             return Ok(match ty.foreign() {
-                Some("Box" | "Wrapping" | "Reverse") => self.default_of(&inside)?,
+                Some("Box" | "Reverse") => self.default_of(&inside)?,
                 Some("Rc" | "Arc") => Value::Counted(Rc::new(self.default_of(&inside)?)),
                 Some(name) => match native::cell_of(name) {
                     Some(cell) if inside.is_any() => Value::cell(cell, Value::Default),
@@ -1831,6 +1831,8 @@ pub fn type_of(value: &Value) -> Ty {
                 Kind::Set => "HashSet",
                 Kind::Sorted => "BTreeSet",
                 Kind::Heap => "BinaryHeap",
+                Kind::Ring => "VecDeque",
+                Kind::Linked => "LinkedList",
                 _ => "Vec",
             };
             let item = list.get(0).map_or(ANY.clone(), |it| type_of(&it));

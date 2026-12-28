@@ -194,18 +194,33 @@ pub fn fitted<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
     };
     Some(match whole.fits(number) {
         true => Value::good(Value::Integer(number, whole)),
-        // The one that Rust gives, that is not the same in all its versions.
-        false => {
-            let error = u8::try_from(if number < 0 { -1i32 } else { 300 });
-            let (text, debug) = match error {
-                Err(error) => (error.to_string(), format!("{error:?}")),
-                Ok(_) => Default::default(),
-            };
-            let debug = ("debug".to_owned(), Value::text(debug));
-            let fields = vec![("text".to_owned(), Value::text(text)), debug];
-            Value::error(super::made("TryFromIntError", "", fields))
-        }
+        false => unfitted(u8::try_from(if number < 0 { -1i32 } else { 300 }).err()),
     })
+}
+
+/// The mistake that Rust gives, that is not the same in all its versions.
+fn unfitted<'a>(error: Option<std::num::TryFromIntError>) -> Value<'a> {
+    let (text, debug) = match error {
+        Some(error) => (error.to_string(), format!("{error:?}")),
+        None => Default::default(),
+    };
+    let debug = ("debug".to_owned(), Value::text(debug));
+    let fields = vec![("text".to_owned(), Value::text(text)), debug];
+    Value::error(super::made("TryFromIntError", "", fields))
+}
+
+/// What was read or changed to a number, for a `NonZero`.
+pub fn never_zero<'a>(number: Value<'a>, is_read: bool) -> Value<'a> {
+    match &number {
+        Value::Good(it) if it.whole() == Some(0) => match is_read {
+            true => {
+                let text = "number would be zero for non-zero type";
+                Value::error(fault("ParseIntError", "Zero", text))
+            }
+            false => unfitted(std::num::NonZeroU8::try_from(0u8).err()),
+        },
+        _ => number,
+    }
 }
 
 /// `f32::from(number)`, which always fits.
@@ -229,12 +244,18 @@ pub fn widened<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
     Some(Value::Integer(number, whole))
 }
 
-/// `u8::MAX`, `f64::consts::PI` and the others.
 /// The number that a `NonZeroU8` has.
 pub fn not_zero(ty: &str) -> Option<Whole> {
     Whole::of(&ty.strip_prefix("NonZero")?.to_lowercase())
 }
 
+/// The number that a `NonZeroU8` or a `NonZero<u8>` has.
+pub fn not_zero_in(ty: &Ty) -> Option<Whole> {
+    let name = ty.foreign()?;
+    not_zero(name).or_else(|| Whole::of(ty.arg(0).foreign().filter(|_| name == "NonZero")?))
+}
+
+/// `u8::MAX`, `f64::consts::PI` and the others.
 pub fn constant<'a>(of: Option<&str>, name: &str) -> Option<Value<'a>> {
     use std::f64::consts;
     if let Some(whole) = of.and_then(Whole::of) {
@@ -564,6 +585,10 @@ fn whole_method<'a>(it: i128, whole: Whole, name: &str, given: &[Value<'a>]) -> 
                 .into_iter()
                 .map(|it| Value::Integer(it.into(), Whole::U8));
             Some(Value::of_kind(Kind::Array, bytes))
+        }
+        ("escape_ascii", None) => {
+            let text = u8::try_from(it).ok()?.escape_ascii().to_string();
+            Some(Value::items(text.chars().map(Value::Char)))
         }
         ("ilog2", None) => it.checked_ilog2().and_then(count),
         ("ilog10", None) => it.checked_ilog10().and_then(count),

@@ -9,7 +9,7 @@ use crate::run::{
     value::{Iter, Kind, Like, Place, Value, Values, item, shared},
 };
 
-use super::{TRY, made, map, measure, whole};
+use super::{TRY, made, map, measure, whole, written};
 
 impl<'a> Machine<'a> {
     /// Something to go through a value. Through a place, it gives the places of what it has.
@@ -559,12 +559,19 @@ impl<'a> Machine<'a> {
         Ok(match name {
             "" => Value::of_kind(Kind::Loose, values),
             "String" | "SharedString" | "str" => whole(&values),
+            "PathBuf" => {
+                let parts = values.iter().map(written::path_text);
+                written::path(parts.collect::<std::path::PathBuf>())
+            }
             "HashSet" => set(self, Kind::Set)?,
             "BTreeSet" => set(self, Kind::Sorted)?,
             "BinaryHeap" => match self.sorted(values, false, None)? {
                 Some(values) => Value::of_kind(Kind::Heap, values),
                 None => Value::Unknown,
             },
+            "VecDeque" | "LinkedList" => {
+                Value::of_kind(Kind::of(name).unwrap_or(Kind::Vec), values)
+            }
             "HashMap" | "BTreeMap" => {
                 let map = map(name == "BTreeMap");
                 if let Value::Map(map) = &map {

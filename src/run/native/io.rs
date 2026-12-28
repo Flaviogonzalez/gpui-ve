@@ -382,7 +382,7 @@ impl<'a> Machine<'a> {
                 }
                 return Ok(Ok(from.len()));
             }
-            Value::List(it) if matches!(it.kind, Kind::Vec | Kind::Loose) => {
+            Value::List(it) if it.kind.grows() || it.kind == Kind::Loose => {
                 let more = self.values(&list(from))?.unwrap_or_default();
                 it.change(|all| all.extend(more));
                 return Ok(Ok(from.len()));

@@ -86,6 +86,7 @@ impl Program {
 
     /// Leaves it ready to be followed. Nothing else can be read from it after this.
     pub fn plain(mut self) -> Self {
+        self.source.add_std();
         let macros = self.source.macros();
         for (module, content) in &mut self.source.modules {
             let mut plain = plain::Plain::new(&macros, module);

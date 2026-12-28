@@ -439,9 +439,12 @@ impl<'a> Machine<'a> {
             let function = (*function).clone();
             return self.function(&function, vec![Value::text(text)], want);
         }
+        if let Some(whole) = super::number::not_zero_in(ty) {
+            let read = super::number::from_radix(text, 10, whole);
+            return Ok(super::number::never_zero(read, true));
+        }
         let name = ty.foreign().unwrap_or_default();
-        let address = super::written::parsed_address(text, name);
-        if let Some(found) = parsed(text, name).or(address) {
+        if let Some(found) = parsed(text, name) {
             return Ok(found);
         }
         let or = |value: Option<Value<'a>>, ty: &str, error: &str| match value {
