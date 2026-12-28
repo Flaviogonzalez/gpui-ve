@@ -6,13 +6,26 @@ It follows the values and not only the types. So the thumb of a `Switch` that is
 
 ## What it knows by itself
 
-Only what is not in the code of the project, because it is of GPUI or of the standard library (`src/run/native.rs`): `div`, lengths and colors, the style methods, `child`, `when`, `hover`, the globals, the entities, `Option` and `Result`, lists, maps, texts and numbers. What is not there is not known, and what depends on it is left out.
+Only what is not in the code of the project, because it is of GPUI or of the standard library (`src/run/native/`): `div`, lengths and colors, the style methods, `child`, `when`, `hover`, the globals and the entities, and from the standard library the numbers, texts, collections, iterators, `Option` and `Result`, cells and locks, `Rc`, `fmt`, paths and times. What is not there is not known, and what depends on it is left out.
 
 Nothing of a catalog is there. **A theme is not of GPUI**, so there is no rule for it. In gpui-catalog it is a `struct` that its code keeps in a global, and `Theme::read(cx)` is a function that is followed like the rest. A catalog that keeps its colors in another way, or has no theme, needs nothing else.
 
 What is in the globals is what the application leaves there when it starts. gpui-registry writes that in `crate::registry::init`, so that function is followed first. A global that nobody set has its default value.
 
 The macros written with `macro_rules!` are expanded before reading, for the reader too (`src/read/macros.rs`).
+
+## How it follows Rust
+
+Four decisions are under everything else.
+
+- **A number has its type.** `250u8.wrapping_add(10)` is 4, `7 / 2` is 3, and an `f32` is written as an `f32`. A `1` alone has none until it meets one that does. An operation that would overflow is not known, as the program would stop there.
+- **A `&mut` is a place**, which is read and written where it is: a name, a field, one of a list, a key of a map or what a `Some` has. The other references are the value itself, because nothing can change while they are there. What is `Copy` is another one when it goes somewhere else, and an `Rc` is the same one.
+- **An iterator is lazy.** It is asked for one value at a time, so one that doesn't end can be followed, and what a closure does happens when it would.
+- **The type that is waited for goes down.** `parse`, `collect`, `into`, `sum` and `Default::default()` do one thing or another by the type that they are asked for. That comes from a `let`, a field, what a function gives or a `::<T>`. It is not an inference: what is only known by how it is used further on is not known here.
+
+The compiler is the judge of all this. The files of `src/run/cases/` are Rust that has nothing to do with an interface, and each one gives some lines. `cargo test` compiles them and also follows them, and the lines have to be the same.
+
+The threads are followed one after the other, and what the machine has (files, network, clock) is not looked at.
 
 ## A picture at rest
 
@@ -29,7 +42,7 @@ It gives a body for the 53 components of gpui-catalog that are read, tried on 20
 - **Images.**
 - **Shadows** that are a list of `BoxShadow`, as the ones of a theme. The schema can't write them.
 - What depends on the clock or on what a crate that is not read does, such as the days of a `Calendar`.
-
+- What a `Drop` does.
 - **What `parse()` gives when its type is not written there** and the text is not a number. `text.parse::<Tree>()` is followed.
 
 The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same.

@@ -183,6 +183,37 @@ impl Source {
         self.follow(module, path, &mut BTreeMap::new())
     }
 
+    /// The variant that a name of `module` is, because of a `use Enum::*` or a
+    /// `use Enum::Variant`.
+    pub fn variant(&self, module: &[String], name: &str) -> Option<Name> {
+        let here = self.modules.get(module)?;
+        let named = here.uses.get(name).and_then(|used| {
+            let (variant, ty) = used.split_last()?;
+            Some((self.resolve(module, ty)?, variant.as_str()))
+        });
+        let all = here
+            .globs
+            .iter()
+            .filter_map(|glob| self.resolve(module, glob));
+        let all = all.map(|ty| (ty, name));
+        named.into_iter().chain(all).find_map(|(ty, variant)| {
+            let (ty, _) = self.behind_alias(ty);
+            let mut variants = self.enumeration(&ty)?.variants.iter();
+            let is_there = variants.any(|it| it.ident == variant);
+            is_there.then(|| [ty, vec![variant.to_owned()]].concat())
+        })
+    }
+
+    /// A path that is of another crate, with the names it has there.
+    pub fn foreign(&self, module: &[String], path: &[String]) -> Name {
+        let here = self.modules.get(module);
+        let used = path.first().and_then(|first| here?.uses.get(first));
+        match used {
+            Some(used) => [used, &path[1..]].concat(),
+            None => path.to_vec(),
+        }
+    }
+
     /// `found` is what was already looked for. Modules import each other with globs, so what is
     /// still being looked for is there too, as not found.
     fn follow(
@@ -416,7 +447,7 @@ fn first_argument(ty: &Type) -> Option<String> {
 }
 
 impl Module {
-    fn add_use(&mut self, tree: &UseTree, mut path: Vec<String>, public: bool) {
+    pub fn add_use(&mut self, tree: &UseTree, mut path: Vec<String>, public: bool) {
         let mut insert = |name: String, path: Vec<String>| {
             if public {
                 self.exported.push(name.clone());

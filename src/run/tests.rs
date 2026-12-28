@@ -19,7 +19,7 @@ const STYLES: &str = "
     pub(crate) use styled;
 ";
 
-fn program(modules: &[(&str, &str)]) -> Program {
+pub fn program(modules: &[(&str, &str)]) -> Program {
     let mut source = Source::default();
     for folder in ["components", "styles"] {
         source.add(vec![folder.to_owned()], Vec::new());

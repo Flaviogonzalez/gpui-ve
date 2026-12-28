@@ -1,19 +1,25 @@
 //! What the code that is followed works with.
 //!
-//! What can change is shared, as a `&mut` would be, and only `clone` makes another one.
+//! What a `&mut` leads to is a [`Place`]. The rest of the references are the value itself, because
+//! nothing can change while they are there.
 
 use std::{
     cell::RefCell,
-    cmp::Ordering,
-    collections::BTreeMap,
+    collections::VecDeque,
     rc::{Rc, Weak},
+    time::Duration,
 };
 
-use syn::{Expr, Signature};
+use syn::Signature;
 
+use super::ty::{Float, Ty, Whole};
 use crate::{Color, Content, Length, StyleRule, read::source::Name};
 
 pub type Shared<T> = Rc<RefCell<T>>;
+
+pub fn shared<T>(value: T) -> Shared<T> {
+    Rc::new(RefCell::new(value))
+}
 
 #[derive(Clone)]
 pub enum Value<'a> {
@@ -23,19 +29,23 @@ pub enum Value<'a> {
     Default,
     Unit,
     Bool(bool),
-    Integer(i64),
-    Number(f64),
+    Integer(i128, Whole),
+    Number(f64, Float),
     Text(Rc<str>),
     Char(char),
     Length(Length),
     Color(Hsla),
-    /// Also an `Ok`, which is like a `Some`.
+    Duration(Duration),
     Option(Option<Rc<Value<'a>>>),
+    /// An `Ok`.
+    Good(Rc<Value<'a>>),
     /// An `Err`.
     Error(Rc<Value<'a>>),
-    /// Also what goes through one.
-    List(Shared<Vec<Value<'a>>>),
+    List(Rc<List<'a>>),
     Map(Shared<Map<'a>>),
+    /// What gives values one at a time, when they are asked.
+    Iter(Shared<Iter<'a>>),
+    Range(Rc<Range<'a>>),
     Tuple(Rc<Vec<Value<'a>>>),
     Struct(Rc<Struct<'a>>),
     Variant(Rc<Variant<'a>>),
@@ -44,7 +54,14 @@ pub enum Value<'a> {
     /// A function that is not in the code, by its path.
     Native(Rc<Vec<String>>),
     /// The one that makes a variant, or a `struct` without names.
-    Maker(Rc<(Name, Option<String>)>),
+    Maker(Rc<(Ty, Option<String>)>),
+    /// `Rc` and `Arc`.
+    Counted(Rc<Value<'a>>),
+    Weak(Weak<Value<'a>>),
+    /// What can change even when it is not `mut`.
+    Cell(Rc<Cell<'a>>),
+    /// Where `Display` writes.
+    Formatter(Shared<Formatter>),
     Element(Shared<Element>),
     Style(Shared<Vec<StyleRule>>),
     /// What GPUI keeps between renders.
@@ -53,8 +70,32 @@ pub enum Value<'a> {
     Context,
     /// Whatever the user put in a slot.
     Slot(Rc<str>),
-    /// A `&mut` to something that is not shared by itself, such as a number.
+    /// A `&mut`.
     Place(Rc<Place<'a>>),
+}
+
+pub type Values<'a> = Vec<Value<'a>>;
+
+/// Which list it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Vec,
+    /// It is copied, and not moved.
+    Array,
+    /// `&mut list[1..3]`: what it has are the places of the other.
+    View,
+    Set,
+    /// A `BTreeSet`.
+    Sorted,
+    /// The last one is the greatest.
+    Heap,
+    /// `collect()`, until something says what it makes.
+    Loose,
+}
+
+pub struct List<'a> {
+    pub kind: Kind,
+    values: RefCell<Values<'a>>,
 }
 
 #[derive(Default)]
@@ -64,24 +105,117 @@ pub struct Map<'a> {
     pub is_sorted: bool,
 }
 
+pub struct Range<'a> {
+    pub start: Option<Value<'a>>,
+    pub end: Option<Value<'a>>,
+    pub is_closed: bool,
+}
+
+pub struct Cell<'a> {
+    pub ty: &'static str,
+    pub value: Shared<Value<'a>>,
+    /// Who makes its value, the first time that someone asks for it.
+    pub make: RefCell<Option<Value<'a>>>,
+}
+
+#[derive(Default)]
+pub struct Formatter {
+    pub text: String,
+    pub spec: Spec,
+}
+
+/// What `{:>8.2}` asks for.
+#[derive(Clone, Debug, Default)]
+pub struct Spec {
+    pub fill: Option<char>,
+    pub align: Option<char>,
+    pub plus: bool,
+    pub alternate: bool,
+    pub zeros: bool,
+    pub width: Option<usize>,
+    pub places: Option<usize>,
+    /// `x`, `b`, `?` and the others.
+    pub how: String,
+}
+
+/// How values are given. What they are taken from is in the first value.
+#[derive(Clone)]
+pub enum Iter<'a> {
+    /// While one is being asked for, so it can't be asked for another.
+    Busy,
+    Items(VecDeque<Value<'a>>),
+    Numbers {
+        next: i128,
+        /// The one after the last.
+        end: Option<i128>,
+        by: i128,
+        like: Like,
+    },
+    Map(Value<'a>, Value<'a>, Ty),
+    Filter(Value<'a>, Value<'a>),
+    FilterMap(Value<'a>, Value<'a>),
+    Flat {
+        from: Value<'a>,
+        by: Option<Value<'a>>,
+        front: Option<Value<'a>>,
+        back: Option<Value<'a>>,
+    },
+    TakeWhile(Value<'a>, Value<'a>),
+    SkipWhile(Value<'a>, Option<Value<'a>>),
+    MapWhile(Value<'a>, Value<'a>),
+    Inspect(Value<'a>, Value<'a>),
+    Scan(Value<'a>, Shared<Value<'a>>, Value<'a>),
+    Take(Value<'a>, usize),
+    Skip(Value<'a>, usize),
+    StepBy(Value<'a>, usize, bool),
+    Enumerate(Value<'a>, usize),
+    Zip(Value<'a>, Value<'a>),
+    Chain(Value<'a>, Value<'a>),
+    Rev(Value<'a>),
+    /// With another reference taken out of each one.
+    Copied(Value<'a>),
+    Peek(Value<'a>, Option<Option<Value<'a>>>),
+    Cycle(Value<'a>, Value<'a>),
+    Repeat(Value<'a>),
+    Calls(Value<'a>),
+    /// `from_fn`, that ends with a `None`.
+    Asks(Value<'a>),
+    Successors(Option<Value<'a>>, Value<'a>),
+    /// Something of the code, that has its own `next`.
+    Own(Value<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Like {
+    Whole(Whole),
+    Char,
+}
+
 /// Where a value is, to change it from somewhere else.
 pub enum Place<'a> {
-    Name(Weak<Scope<'a>>, String),
+    Slot(Shared<Value<'a>>),
     Field(Rc<Struct<'a>>, String),
-    Item(Shared<Vec<Value<'a>>>, usize),
+    Item(Rc<List<'a>>, usize),
     /// Maybe there is nothing there yet.
     Entry(Shared<Map<'a>>, Value<'a>),
+    /// Inside of a value that is not shared: a field, or what a `Some` has.
+    Part(Rc<Place<'a>>, usize),
 }
 
 pub struct Struct<'a> {
-    pub ty: Name,
-    pub fields: RefCell<BTreeMap<String, Value<'a>>>,
+    pub ty: Ty,
+    /// In the order they are declared.
+    pub fields: RefCell<Fields<'a>>,
 }
 
+pub type Fields<'a> = Vec<(String, Value<'a>)>;
+
 pub struct Variant<'a> {
-    pub ty: Name,
+    pub ty: Ty,
     pub name: String,
-    pub fields: Vec<(String, Value<'a>)>,
+    /// Which one of the `enum` it is.
+    pub index: usize,
+    pub fields: Fields<'a>,
 }
 
 pub struct Closure<'a> {
@@ -93,16 +227,18 @@ pub struct Closure<'a> {
 pub struct Function<'a> {
     pub module: &'a Name,
     /// Its `Self`. A method of a trait takes it from what it is called on.
-    pub this: Option<Rc<Name>>,
+    pub this: Option<Rc<Ty>>,
     /// The trait it is of.
     pub of: Option<String>,
+    /// The generic types of its `impl`, and what they are in there.
+    pub block: Option<&'a syn::ItemImpl>,
     pub sig: &'a Signature,
-    pub block: &'a syn::Block,
+    pub body: &'a syn::Block,
     pub generics: Generics,
 }
 
 /// The types that the generic ones stand for.
-pub type Generics = Rc<BTreeMap<String, Name>>;
+pub type Generics = Rc<Vec<(String, Ty)>>;
 
 /// A `div`, or whatever takes styles and children like it.
 #[derive(Default)]
@@ -124,23 +260,33 @@ pub struct Hsla {
 #[derive(Clone)]
 pub struct At<'a> {
     pub module: &'a Name,
-    pub this: Option<Rc<Name>>,
+    pub this: Option<Rc<Ty>>,
     pub generics: Generics,
+    /// What `return` gives here, for `?`.
+    pub returns: Rc<Ty>,
     scope: Rc<Scope<'a>>,
+}
+
+struct Local<'a> {
+    name: String,
+    value: Shared<Value<'a>>,
+    /// If the code says it.
+    ty: Rc<Ty>,
 }
 
 #[derive(Default)]
 pub struct Scope<'a> {
-    names: RefCell<BTreeMap<String, Value<'a>>>,
+    names: RefCell<Vec<Local<'a>>>,
     parent: Option<Rc<Scope<'a>>>,
 }
 
 impl<'a> At<'a> {
-    pub fn new(module: &'a Name, this: Option<Rc<Name>>) -> Self {
+    pub fn new(module: &'a Name, this: Option<Rc<Ty>>) -> Self {
         Self {
             module,
             this,
             generics: Generics::default(),
+            returns: Rc::default(),
             scope: Rc::default(),
         }
     }
@@ -148,119 +294,219 @@ impl<'a> At<'a> {
     /// A block inside of it.
     pub fn inside(&self) -> Self {
         Self {
-            module: self.module,
-            this: self.this.clone(),
-            generics: self.generics.clone(),
             scope: Rc::new(Scope {
                 names: RefCell::default(),
                 parent: Some(self.scope.clone()),
             }),
+            ..self.clone()
         }
     }
 
+    /// The same place in the code, without any name.
+    pub fn alone(&self) -> Self {
+        Self {
+            scope: Rc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The last one with a name is the one that counts, and the others are still where they are.
     pub fn bind(&self, name: String, value: Value<'a>) {
-        self.scope.names.borrow_mut().insert(name, value);
+        self.scope.names.borrow_mut().push(Local {
+            name,
+            value: shared(value),
+            ty: Rc::default(),
+        });
+    }
+
+    /// The type of the last name, when it is that one.
+    pub fn say(&self, name: &str, ty: &Ty) {
+        let mut names = self.scope.names.borrow_mut();
+        if let Some(last) = names.last_mut().filter(|it| it.name == name) {
+            last.ty = Rc::new(ty.clone());
+        }
+    }
+
+    fn local<T>(&self, name: &str, get: impl Fn(&Local<'a>) -> T) -> Option<T> {
+        let mut scope = Some(&self.scope);
+        while let Some(here) = scope {
+            let names = here.names.borrow();
+            if let Some(local) = names.iter().rev().find(|it| it.name == name) {
+                return Some(get(local));
+            }
+            scope = here.parent.as_ref();
+        }
+        None
+    }
+
+    pub fn slot(&self, name: &str) -> Option<Shared<Value<'a>>> {
+        self.local(name, |it| it.value.clone())
+    }
+
+    pub fn ty(&self, name: &str) -> Option<Rc<Ty>> {
+        self.local(name, |it| it.ty.clone())
     }
 
     pub fn get(&self, name: &str) -> Option<Value<'a>> {
-        let mut scope = Some(&self.scope);
-        while let Some(here) = scope {
-            if let Some(value) = here.names.borrow().get(name) {
-                return Some(value.clone());
-            }
-            scope = here.parent.as_ref();
-        }
-        None
+        self.slot(name).map(|slot| slot.borrow().clone())
     }
 
-    /// A `&mut` to a name.
-    pub fn place(&self, name: &str) -> Option<Place<'a>> {
-        let mut scope = Some(&self.scope);
-        while let Some(here) = scope {
-            if here.names.borrow().contains_key(name) {
-                return Some(Place::Name(Rc::downgrade(here), name.to_owned()));
-            }
-            scope = here.parent.as_ref();
-        }
-        None
-    }
-
-    pub fn set(&self, name: &str, value: Value<'a>) {
-        let mut scope = Some(&self.scope);
-        while let Some(here) = scope {
-            if let Some(old) = here.names.borrow_mut().get_mut(name) {
-                *old = value;
-                return;
-            }
-            scope = here.parent.as_ref();
-        }
+    pub fn generic(&self, name: &str) -> Option<&Ty> {
+        let mut generics = self.generics.iter();
+        generics.find(|it| it.0 == name).map(|it| &it.1)
     }
 }
 
-impl<'a> Map<'a> {
-    pub fn get(&self, key: &Value<'a>) -> Option<&Value<'a>> {
-        let mut entries = self.entries.iter();
-        let found = entries.find(|entry| entry.0.equals(key) == Some(true));
-        found.map(|entry| &entry.1)
+impl<'a> List<'a> {
+    pub fn new(kind: Kind, values: Values<'a>) -> Rc<Self> {
+        Rc::new(Self {
+            kind,
+            values: RefCell::new(values),
+        })
     }
 
-    pub fn insert(&mut self, key: Value<'a>, value: Value<'a>) -> Option<Value<'a>> {
-        let mut entries = self.entries.iter_mut();
-        if let Some(entry) = entries.find(|entry| entry.0.equals(&key) == Some(true)) {
-            return Some(std::mem::replace(&mut entry.1, value));
+    pub fn len(&self) -> usize {
+        self.values.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn all(&self) -> Values<'a> {
+        let values = self.values.borrow();
+        match self.kind {
+            Kind::View => values.iter().map(Value::read).collect(),
+            _ => values.clone(),
         }
-        let index = if self.is_sorted {
-            let is_after =
-                |entry: &(Value<'a>, _)| entry.0.compare(&key) == Some(Ordering::Greater);
-            self.entries.iter().position(is_after)
-        } else {
-            None
-        };
-        let index = index.unwrap_or(self.entries.len());
-        self.entries.insert(index, (key, value));
-        None
     }
 
-    pub fn remove(&mut self, key: &Value<'a>) -> Option<Value<'a>> {
-        let mut entries = self.entries.iter();
-        let index = entries.position(|entry| entry.0.equals(key) == Some(true))?;
-        Some(self.entries.remove(index).1)
+    pub fn get(&self, index: usize) -> Option<Value<'a>> {
+        let value = self.values.borrow().get(index).cloned()?;
+        Some(match self.kind {
+            Kind::View => value.read(),
+            _ => value,
+        })
+    }
+
+    pub fn put(&self, index: usize, value: Value<'a>) {
+        if self.kind == Kind::View {
+            if let Some(Value::Place(place)) = self.values.borrow().get(index) {
+                place.write(value);
+            }
+        } else if let Some(old) = self.values.borrow_mut().get_mut(index) {
+            *old = value;
+        }
+    }
+
+    pub fn put_all(&self, values: Values<'a>) {
+        if self.kind == Kind::View {
+            let all = values.into_iter().enumerate();
+            all.for_each(|(index, value)| self.put(index, value));
+        } else {
+            *self.values.borrow_mut() = values;
+        }
+    }
+
+    /// To add or take. A part of another list can't do that.
+    pub fn change<T>(&self, change: impl FnOnce(&mut Values<'a>) -> T) -> T {
+        change(&mut self.values.borrow_mut())
+    }
+}
+
+/// A `&mut` to one of a list.
+pub fn item<'a>(list: &Rc<List<'a>>, index: usize) -> Value<'a> {
+    if list.kind == Kind::View {
+        let place = list.values.borrow().get(index).cloned();
+        return place.unwrap_or(Value::Unknown);
+    }
+    Value::Place(Rc::new(Place::Item(list.clone(), index)))
+}
+
+impl<'a> Struct<'a> {
+    pub fn get(&self, name: &str) -> Option<Value<'a>> {
+        let fields = self.fields.borrow();
+        let found = fields.iter().find(|field| field.0 == name);
+        found.map(|field| field.1.clone())
+    }
+
+    pub fn put(&self, name: &str, value: Value<'a>) {
+        let mut fields = self.fields.borrow_mut();
+        match fields.iter_mut().find(|field| field.0 == name) {
+            Some(field) => field.1 = value,
+            None => fields.push((name.to_owned(), value)),
+        }
+    }
+
+    pub fn values(&self) -> Values<'a> {
+        let fields = self.fields.borrow();
+        fields.iter().map(|field| field.1.clone()).collect()
     }
 }
 
 impl<'a> Place<'a> {
     pub fn read(&self) -> Value<'a> {
         let found = match self {
-            Self::Name(scope, name) => {
-                let scope = scope.upgrade();
-                scope.and_then(|scope| scope.names.borrow().get(name).cloned())
-            }
-            Self::Field(value, name) => value.fields.borrow().get(name).cloned(),
-            Self::Item(list, index) => list.borrow().get(*index).cloned(),
-            Self::Entry(map, key) => map.borrow().get(key).cloned(),
+            Self::Slot(slot) => Some(slot.borrow().clone()),
+            Self::Field(value, name) => value.get(name),
+            Self::Item(list, index) => list.get(*index),
+            Self::Entry(map, key) => map.borrow().at(key),
+            Self::Part(whole, index) => whole.read().part(*index),
         };
         // It can be another place.
         found.map_or(Value::Unknown, |found| found.read())
     }
 
+    /// What is there is another reference: writing goes to where that one leads.
+    fn next(&self) -> Option<Rc<Place<'a>>> {
+        let found = match self {
+            Self::Slot(slot) => slot.borrow().clone(),
+            Self::Field(value, name) => value.get(name)?,
+            Self::Item(list, index) => list.values.borrow().get(*index).cloned()?,
+            _ => return None,
+        };
+        match found {
+            Value::Place(place) => Some(place),
+            _ => None,
+        }
+    }
+
     pub fn write(&self, value: Value<'a>) {
+        if let Some(next) = self.next() {
+            return next.write(value);
+        }
         match self {
-            Self::Name(scope, name) => {
-                if let Some(scope) = scope.upgrade() {
-                    scope.names.borrow_mut().insert(name.clone(), value);
+            Self::Slot(slot) => *slot.borrow_mut() = value,
+            Self::Field(it, name) => it.put(name, value),
+            Self::Item(list, index) => list.put(*index, value),
+            Self::Entry(map, key) => map.borrow_mut().put(key, value),
+            Self::Part(whole, index) => {
+                let old = whole.read();
+                if let Value::Struct(it) = &old {
+                    let name = it.fields.borrow().get(*index).map(|it| it.0.clone());
+                    it.put(&name.unwrap_or_default(), value);
+                } else {
+                    whole.write(old.with_part(*index, value));
                 }
             }
-            Self::Field(it, name) => {
-                it.fields.borrow_mut().insert(name.clone(), value);
-            }
-            Self::Item(list, index) => {
-                if let Some(old) = list.borrow_mut().get_mut(*index) {
-                    *old = value;
-                }
-            }
-            Self::Entry(map, key) => {
-                map.borrow_mut().insert(key.clone(), value);
-            }
+        }
+    }
+}
+
+impl<'a> Map<'a> {
+    /// The value of the same key, that is one of its own.
+    fn at(&self, key: &Value<'a>) -> Option<Value<'a>> {
+        self.index(key).map(|index| self.entries[index].1.clone())
+    }
+
+    fn index(&self, key: &Value<'a>) -> Option<usize> {
+        let mut entries = self.entries.iter();
+        entries.position(|entry| entry.0.is_same(key))
+    }
+
+    fn put(&mut self, key: &Value<'a>, value: Value<'a>) {
+        if let Some(index) = self.index(key) {
+            self.entries[index].1 = value;
         }
     }
 }
@@ -274,85 +520,66 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// Whether what is changed in one of its clones is changed in all.
-    pub fn is_shared(&self) -> bool {
-        !matches!(
-            self,
-            Self::Default
-                | Self::Unit
-                | Self::Bool(_)
-                | Self::Integer(_)
-                | Self::Number(_)
-                | Self::Text(_)
-                | Self::Char(_)
-                | Self::Length(_)
-                | Self::Color(_)
-                | Self::Option(_)
-                | Self::Error(_)
-                | Self::Tuple(_)
-                | Self::Variant(_)
-        )
+    /// Also out of the ones that only count, or that can change.
+    pub fn open(&self) -> Self {
+        let value = self.shell();
+        if let Self::Variant(it) = &value
+            && (it.ty.is("Cow") || it.ty.is("PathBuf"))
+            && let Some(inside) = it.fields.first()
+        {
+            return inside.1.open();
+        }
+        value
     }
 
-    /// A `&mut` to this value, which is in `place`.
-    pub fn at(self, place: impl FnOnce() -> Place<'a>) -> Self {
-        if self.is_shared() {
-            return self;
+    /// The same, but of a `Cow` it says which of the two it is.
+    pub fn shell(&self) -> Self {
+        match self {
+            Self::Place(place) => place.read().shell(),
+            Self::Counted(value) => value.shell(),
+            Self::Cell(cell) => cell.value.borrow().shell(),
+            _ => self.clone(),
         }
-        Self::Place(Rc::new(place()))
     }
 
-    pub fn map(entries: impl IntoIterator<Item = Self>, is_sorted: bool) -> Self {
-        let mut map = Map {
-            is_sorted,
-            ..Map::default()
-        };
-        for entry in entries {
-            if let Self::Tuple(entry) = entry
-                && let [key, value] = &entry[..]
-            {
-                map.insert(key.clone(), value.clone());
-            }
-        }
-        Self::Map(Rc::new(RefCell::new(map)))
+    pub fn int(value: impl TryInto<i128>) -> Self {
+        Self::Integer(value.try_into().unwrap_or_default(), Whole::Any)
     }
 
-    /// As Rust derives it. Nothing when it can't be known.
-    pub fn compare(&self, other: &Self) -> Option<Ordering> {
-        let all = |one: &[Self], other: &[Self]| {
-            for (one, other) in one.iter().zip(other) {
-                match one.compare(other)? {
-                    Ordering::Equal => {}
-                    order => return Some(order),
-                }
-            }
-            Some(one.len().cmp(&other.len()))
-        };
-        match (self, other) {
-            (Self::Place(_), _) | (_, Self::Place(_)) => self.read().compare(&other.read()),
-            (Self::Text(one), Self::Text(other)) => Some(one.cmp(other)),
-            (Self::Char(one), Self::Char(other)) => Some(one.cmp(other)),
-            (Self::Bool(one), Self::Bool(other)) => Some(one.cmp(other)),
-            (Self::Length(one), Self::Length(other)) if one.unit() == other.unit() => {
-                super::eval::measure(self)?
-                    .partial_cmp(&super::eval::measure(&Self::Length(*other))?)
-            }
-            (Self::Tuple(one), Self::Tuple(other)) => all(one, other),
-            (Self::List(one), Self::List(other)) => all(&one.borrow(), &other.borrow()),
-            (Self::Option(one), Self::Option(other)) => match (one, other) {
-                (Some(one), Some(other)) => one.compare(other),
-                _ => Some(one.is_some().cmp(&other.is_some())),
-            },
-            _ => self.number()?.partial_cmp(&other.number()?),
-        }
+    pub fn size(value: usize) -> Self {
+        Self::Integer(value as i128, Whole::Usize)
+    }
+
+    pub fn float(value: f64) -> Self {
+        Self::Number(value, Float::Any)
     }
 
     pub fn text(text: impl Into<Rc<str>>) -> Self {
         Self::Text(text.into())
     }
 
+    pub fn known(value: Option<bool>) -> Self {
+        value.map_or(Self::Unknown, Self::Bool)
+    }
+
     pub fn list(values: impl IntoIterator<Item = Self>) -> Self {
-        Self::List(Rc::new(RefCell::new(values.into_iter().collect())))
+        Self::of_kind(Kind::Vec, values)
+    }
+
+    pub fn of_kind(kind: Kind, values: impl IntoIterator<Item = Self>) -> Self {
+        Self::List(List::new(kind, values.into_iter().collect()))
+    }
+
+    pub fn iter(iter: Iter<'a>) -> Self {
+        Self::Iter(shared(iter))
+    }
+
+    pub fn items(values: impl IntoIterator<Item = Self>) -> Self {
+        Self::iter(Iter::Items(values.into_iter().collect()))
+    }
+
+    pub fn tuple(values: impl IntoIterator<Item = Self>) -> Self {
+        Self::Tuple(Rc::new(values.into_iter().collect()))
     }
 
     pub fn some(value: Self) -> Self {
@@ -363,6 +590,14 @@ impl<'a> Value<'a> {
         Self::Option(value.map(Rc::new))
     }
 
+    pub fn good(value: Self) -> Self {
+        Self::Good(Rc::new(value))
+    }
+
+    pub fn error(value: Self) -> Self {
+        Self::Error(Rc::new(value))
+    }
+
     pub fn style() -> Self {
         Self::Style(Rc::default())
     }
@@ -371,34 +606,54 @@ impl<'a> Value<'a> {
         Self::Element(Rc::default())
     }
 
-    pub fn structure(ty: Name, fields: impl IntoIterator<Item = (String, Self)>) -> Self {
+    pub fn cell(ty: &'static str, value: Self) -> Self {
+        Self::Cell(Rc::new(Cell {
+            ty,
+            value: shared(value),
+            make: RefCell::default(),
+        }))
+    }
+
+    pub fn structure(ty: Ty, fields: Fields<'a>) -> Self {
         Self::Struct(Rc::new(Struct {
             ty,
-            fields: RefCell::new(fields.into_iter().collect()),
+            fields: RefCell::new(fields),
         }))
     }
 
     pub fn truth(&self) -> Option<bool> {
-        match self {
-            Self::Bool(value) => Some(*value),
+        match self.open() {
+            Self::Bool(value) => Some(value),
             Self::Default => Some(false),
-            Self::Place(place) => place.read().truth(),
             _ => None,
         }
     }
 
     pub fn number(&self) -> Option<f64> {
         match self {
-            Self::Integer(value) => Some(*value as f64),
-            Self::Number(value) => Some(*value),
+            Self::Integer(value, _) => Some(*value as f64),
+            Self::Number(value, _) => Some(*value),
             Self::Default => Some(0.),
-            Self::Place(place) => place.read().number(),
+            Self::Place(_) | Self::Counted(_) => self.open().number(),
             _ => None,
         }
     }
 
+    pub fn whole(&self) -> Option<i128> {
+        match self {
+            Self::Integer(value, _) => Some(*value),
+            Self::Default => Some(0),
+            Self::Place(_) | Self::Counted(_) => self.open().whole(),
+            _ => None,
+        }
+    }
+
+    pub fn count(&self) -> Option<usize> {
+        self.whole().and_then(|it| it.try_into().ok())
+    }
+
     /// The type its methods are of.
-    pub fn ty(&self) -> Option<&Name> {
+    pub fn ty(&self) -> Option<&Ty> {
         match self {
             Self::Struct(value) => Some(&value.ty),
             Self::Variant(value) => Some(&value.ty),
@@ -406,95 +661,186 @@ impl<'a> Value<'a> {
         }
     }
 
-    /// Another one like it, that changes on its own.
-    pub fn copy(&self) -> Self {
+    /// One of the values it has inside, by the order they have there.
+    pub fn part(&self, index: usize) -> Option<Self> {
         match self {
-            Self::List(values) => Self::list(values.borrow().iter().map(Self::copy)),
+            Self::Option(value) => value.as_deref().cloned(),
+            Self::Good(value) | Self::Error(value) => Some((**value).clone()),
+            Self::Counted(value) => Some((**value).clone()),
+            Self::Tuple(values) => values.get(index).cloned(),
+            Self::Variant(value) => value.fields.get(index).map(|it| it.1.clone()),
+            Self::Struct(value) => value.fields.borrow().get(index).map(|it| it.1.clone()),
+            _ => None,
+        }
+    }
+
+    fn with_part(&self, index: usize, value: Self) -> Self {
+        match self {
+            Self::Option(_) => Self::some(value),
+            Self::Counted(_) => Self::Counted(Rc::new(value)),
+            Self::Good(_) => Self::good(value),
+            Self::Error(_) => Self::error(value),
+            Self::Tuple(values) => {
+                let mut values = values.to_vec();
+                if let Some(old) = values.get_mut(index) {
+                    *old = value;
+                }
+                Self::tuple(values)
+            }
+            Self::Variant(it) => {
+                let mut fields = it.fields.clone();
+                if let Some(old) = fields.get_mut(index) {
+                    old.1 = value;
+                }
+                Self::Variant(Rc::new(Variant {
+                    ty: it.ty.clone(),
+                    name: it.name.clone(),
+                    index: it.index,
+                    fields,
+                }))
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// The place of a part, when this is one.
+    pub fn place_of(&self, index: usize) -> Option<Self> {
+        let Self::Place(place) = self else {
+            return None;
+        };
+        Some(match place.read() {
+            Self::Struct(it) => {
+                let name = it.fields.borrow().get(index)?.0.clone();
+                Self::Place(Rc::new(Place::Field(it, name)))
+            }
+            Self::List(list) => item(&list, index),
+            _ => Self::Place(Rc::new(Place::Part(place.clone(), index))),
+        })
+    }
+
+    /// Another one like it, that changes on its own. What a `struct` of the code does when it is
+    /// cloned by hand is not here.
+    pub fn copy(&self) -> Self {
+        let fields = |fields: &Fields<'a>| -> Fields<'a> {
+            let fields = fields.iter();
+            fields.map(|(name, it)| (name.clone(), it.copy())).collect()
+        };
+        match self {
+            Self::List(list) => {
+                let kind = match list.kind {
+                    Kind::View | Kind::Loose => Kind::Vec,
+                    kind => kind,
+                };
+                Self::of_kind(kind, list.all().iter().map(Self::copy))
+            }
             Self::Option(Some(value)) => Self::some(value.copy()),
-            Self::Error(value) => Self::Error(Rc::new(value.copy())),
+            Self::Good(value) => Self::good(value.copy()),
+            Self::Error(value) => Self::error(value.copy()),
             Self::Place(place) => place.read().copy(),
             Self::Map(map) => {
                 let map = map.borrow();
                 let entries = map.entries.iter();
                 let entries = entries.map(|(key, value)| (key.copy(), value.copy()));
-                Self::Map(Rc::new(RefCell::new(Map {
+                Self::Map(shared(Map {
                     entries: entries.collect(),
                     is_sorted: map.is_sorted,
-                })))
+                }))
             }
-            Self::Tuple(values) => Self::Tuple(Rc::new(values.iter().map(Self::copy).collect())),
-            Self::Struct(value) => {
-                let fields = value.fields.borrow();
-                let fields = fields.iter().map(|(name, it)| (name.clone(), it.copy()));
-                Self::structure(value.ty.clone(), fields.collect::<Vec<_>>())
-            }
+            Self::Tuple(values) => Self::tuple(values.iter().map(Self::copy)),
+            Self::Struct(it) => Self::structure(it.ty.clone(), fields(&it.fields.borrow())),
             Self::Variant(value) => Self::Variant(Rc::new(Variant {
                 ty: value.ty.clone(),
                 name: value.name.clone(),
-                fields: value
-                    .fields
-                    .iter()
-                    .map(|(name, it)| (name.clone(), it.copy()))
-                    .collect(),
+                index: value.index,
+                fields: fields(&value.fields),
             })),
-            Self::Style(rules) => Self::Style(Rc::new(RefCell::new(rules.borrow().clone()))),
+            Self::Cell(cell) => Self::cell(cell.ty, cell.value.borrow().copy()),
+            Self::Iter(iter) => Self::iter(iter.borrow().copy()),
+            Self::Style(rules) => Self::Style(shared(rules.borrow().clone())),
             _ => self.clone(),
         }
     }
 
-    /// Nothing when it can't be known.
-    pub fn equals(&self, other: &Self) -> Option<bool> {
-        if let (Some(one), Some(other)) = (self.number(), other.number()) {
-            return Some(one == other);
-        }
-        let all = |one: &[Self], other: &[Self]| {
-            if one.len() != other.len() {
-                return Some(false);
-            }
-            let mut same = Some(true);
-            for (one, other) in one.iter().zip(other) {
-                match one.equals(other) {
-                    Some(true) => {}
-                    Some(false) => return Some(false),
-                    None => same = None,
-                }
-            }
-            same
+    /// Whether it is the same key. The ones of a map were already compared.
+    fn is_same(&self, other: &Self) -> bool {
+        let all = |a: &[Self], b: &[Self]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.is_same(b))
         };
         match (self, other) {
-            (Self::Unit, Self::Unit) => Some(true),
-            (Self::Place(_), _) | (_, Self::Place(_)) => self.read().equals(&other.read()),
-            (Self::Text(one), Self::Text(other)) => Some(one == other),
-            (Self::Char(one), Self::Char(other)) => Some(one == other),
-            (Self::Error(one), Self::Error(other)) => one.equals(other),
-            (Self::Error(_), Self::Option(_)) | (Self::Option(_), Self::Error(_)) => Some(false),
-            (Self::Length(one), Self::Length(other)) => Some(one == other),
-            (Self::Color(one), Self::Color(other)) => Some(one == other),
-            (Self::Option(one), Self::Option(other)) => match (one, other) {
-                (Some(one), Some(other)) => one.equals(other),
-                (None, None) => Some(true),
-                _ => Some(false),
+            (Self::Unit, Self::Unit) => true,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Char(a), Self::Char(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Integer(a, _), Self::Integer(b, _)) => a == b,
+            (Self::Option(a), Self::Option(b)) => match (a, b) {
+                (Some(a), Some(b)) => a.is_same(b),
+                (a, b) => a.is_none() && b.is_none(),
             },
-            (Self::List(one), Self::List(other)) => all(&one.borrow(), &other.borrow()),
-            (Self::Tuple(one), Self::Tuple(other)) => all(one, other),
-            (Self::Variant(one), Self::Variant(other)) => {
-                if one.name != other.name {
-                    return Some(false);
+            (Self::Tuple(a), Self::Tuple(b)) => all(a, b),
+            (Self::List(a), Self::List(b)) => all(&a.all(), &b.all()),
+            (Self::Struct(a), Self::Struct(b)) => Rc::ptr_eq(a, b) || all(&a.values(), &b.values()),
+            (Self::Variant(a), Self::Variant(b)) => {
+                a.name == b.name
+                    && a.fields
+                        .iter()
+                        .zip(&b.fields)
+                        .all(|(a, b)| a.1.is_same(&b.1))
+            }
+            (Self::Place(_) | Self::Counted(_), _) | (_, Self::Place(_) | Self::Counted(_)) => {
+                self.open().is_same(&other.open())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Iter<'a> {
+    /// Another one that goes on from the same point.
+    fn copy(&self) -> Self {
+        let mut other = self.clone();
+        match &mut other {
+            Self::Flat {
+                from, front, back, ..
+            } => {
+                *from = from.copy_iter();
+                for it in [front, back].into_iter().flatten() {
+                    *it = it.copy_iter();
                 }
-                let values = |it: &Variant<'a>| -> Vec<_> {
-                    it.fields.iter().map(|field| field.1.clone()).collect()
-                };
-                all(&values(one), &values(other))
             }
-            (Self::Struct(one), Self::Struct(other)) if one.ty == other.ty => {
-                let values =
-                    |it: &Struct<'a>| -> Vec<_> { it.fields.borrow().values().cloned().collect() };
-                all(&values(one), &values(other))
+            Self::Zip(a, b) | Self::Chain(a, b) | Self::Cycle(a, b) => {
+                *a = a.copy_iter();
+                *b = b.copy_iter();
             }
-            _ => match (self.truth(), other.truth()) {
-                (Some(one), Some(other)) => Some(one == other),
-                _ => None,
-            },
+            Self::Scan(from, state, _) => {
+                *from = from.copy_iter();
+                *state = shared(state.clone().borrow().copy());
+            }
+            Self::Own(from) => *from = from.copy(),
+            Self::Map(from, ..)
+            | Self::Filter(from, _)
+            | Self::FilterMap(from, _)
+            | Self::TakeWhile(from, _)
+            | Self::SkipWhile(from, _)
+            | Self::MapWhile(from, _)
+            | Self::Inspect(from, _)
+            | Self::Take(from, _)
+            | Self::Skip(from, _)
+            | Self::StepBy(from, ..)
+            | Self::Enumerate(from, _)
+            | Self::Rev(from)
+            | Self::Copied(from)
+            | Self::Peek(from, _) => *from = from.copy_iter(),
+            _ => {}
+        }
+        other
+    }
+}
+
+impl Value<'_> {
+    fn copy_iter(&self) -> Self {
+        match self {
+            Self::Iter(iter) => Self::iter(iter.borrow().copy()),
+            _ => self.clone(),
         }
     }
 }
@@ -537,18 +883,6 @@ impl Hsla {
             channel(4.),
             a,
         ]))
-    }
-}
-
-/// Without the parentheses and references around it.
-pub fn bare(mut expression: &Expr) -> &Expr {
-    loop {
-        expression = match expression {
-            Expr::Paren(it) => &it.expr,
-            Expr::Group(it) => &it.expr,
-            Expr::Reference(it) => &it.expr,
-            _ => return expression,
-        };
     }
 }
 

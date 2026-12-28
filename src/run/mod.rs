@@ -1,16 +1,22 @@
 //! What a component looks like, by following its code: the call that uses it, its builder and its
 //! `render`, with the values that a view gives it.
 //!
-//! Nothing is compiled. What only GPUI knows is said in `native`, and there is nothing in here
-//! about a catalog: its theme is a global like any other, that its own code reads. What can't be
-//! followed is left out, and said.
+//! Nothing is compiled. What only GPUI and the standard library know is said in `native`, and there
+//! is nothing in here about a catalog: its theme is a global like any other, that its own code
+//! reads. What can't be followed is left out, and said.
 
+mod call;
+#[cfg(test)]
+mod cases;
+mod compare;
 mod eval;
 mod index;
 mod native;
+mod pattern;
 mod plain;
 #[cfg(test)]
 mod tests;
+mod ty;
 mod value;
 
 use std::{collections::BTreeMap, io, path::Path};
@@ -76,12 +82,31 @@ impl Program {
     pub fn plain(mut self) -> Self {
         let macros = self.source.macros();
         for (module, content) in &mut self.source.modules {
-            let mut plain = plain::Plain {
-                macros: &macros,
-                module,
-            };
+            let mut plain = plain::Plain::new(&macros, module);
+            let locals = content.items.extract_if(.., |item| match item {
+                syn::Item::Macro(it) => it.mac.path.is_ident("thread_local"),
+                _ => false,
+            });
+            let locals: Vec<_> = locals.collect();
+            for item in locals {
+                if let syn::Item::Macro(it) = item {
+                    content.items.extend(plain::statics(&it.mac));
+                }
+            }
+            plain.names = content
+                .items
+                .iter()
+                .filter_map(plain::name_of)
+                .map(|it| it.to_string())
+                .collect();
             for item in &mut content.items {
                 plain.visit_item_mut(item);
+            }
+            for item in plain.lifted {
+                match item {
+                    syn::Item::Use(item) => content.add_use(&item.tree, Vec::new(), false),
+                    item => content.items.push(item),
+                }
             }
         }
         self
@@ -120,10 +145,7 @@ impl<'a> Runner<'a> {
             return drawn;
         };
         let macros = Default::default();
-        let mut plain = plain::Plain {
-            macros: &macros,
-            module: home,
-        };
+        let mut plain = plain::Plain::new(&macros, home);
         plain.visit_expr_mut(&mut expression);
         run(
             &self.index,

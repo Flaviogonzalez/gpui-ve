@@ -1,0 +1,99 @@
+//! Rust that has nothing to do with the interface. The compiler says what it gives, and the
+//! runner has to give the same.
+//!
+//! Each file has a function that gives lines, so what is wrong can be told from the rest.
+
+// It is written as anyone could, and not as clippy would.
+#![allow(clippy::all, dead_code, unused, invalid_nan_comparisons)]
+
+use super::{
+    Runner,
+    eval::{Exit, Machine},
+    index::Index,
+    native::NOWHERE,
+    tests::program,
+    value::At,
+    value::Value,
+};
+
+macro_rules! cases {
+    ($($name:ident),+ $(,)?) => {
+        $(mod $name;)+
+        $(
+            #[test]
+            fn $name() {
+                compare(include_str!(concat!(stringify!($name), ".rs")), $name::lines());
+            }
+        )+
+    };
+}
+
+cases!(
+    cells,
+    collections,
+    convert,
+    format,
+    items,
+    iterators,
+    numbers,
+    operators,
+    options,
+    slices,
+    text,
+    time,
+    values,
+);
+
+/// The lines that the code of a case gives when it is followed.
+fn followed(code: &str) -> Result<Vec<String>, String> {
+    let program = program(&[("case", code)]).plain();
+    let index = Index::new(&program.source);
+    let mut machine = Machine::new(&index);
+    let call = syn::parse_str("crate::case::lines()").unwrap();
+    let found = machine.eval(&call, &At::new(&NOWHERE, None));
+    let found = match found.and_then(|it| machine.values(&it)) {
+        Ok(Some(found)) => found,
+        Err(Exit::Stop(reason)) => return Err(reason),
+        _ => return Err("it is not known".into()),
+    };
+    let found = found.iter().map(|line| match line.read() {
+        Value::Text(line) => line.to_string(),
+        _ => "?".into(),
+    });
+    Ok(found.collect())
+}
+
+fn compare(code: &'static str, lines: Vec<String>) {
+    let thread = std::thread::Builder::new().stack_size(Runner::STACK);
+    let thread = thread.spawn(move || {
+        let found = followed(code).unwrap();
+        let mut wrong = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let found = found.get(index).map_or("nothing", |it| it);
+            if found != line {
+                wrong.push(format!("{index}: {line:?}, and not {found:?}"));
+            }
+        }
+        let count = lines.len();
+        assert!(
+            wrong.is_empty(),
+            "{} of {count}\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    });
+    if let Err(panic) = thread.unwrap().join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Prints the lines that a file gives, to look at one thing alone: `CASE=path cargo test one --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn one() {
+    let code = std::fs::read_to_string(std::env::var("CASE").unwrap()).unwrap();
+    for line in followed(&code).unwrap() {
+        println!("| {line}");
+    }
+}
