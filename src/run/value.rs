@@ -188,6 +188,16 @@ pub enum Iter<'a> {
     Successors(Option<Value<'a>>, Value<'a>),
     /// Something of the code, that has its own `next`.
     Own(Value<'a>),
+    /// What a reader of `std::io` has.
+    Read(Value<'a>, Part),
+}
+
+/// What is taken each time from a reader.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Byte,
+    Line,
+    Until(u8),
 }
 
 #[derive(Clone, Copy)]

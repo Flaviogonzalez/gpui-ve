@@ -20,7 +20,8 @@ impl<'a> Machine<'a> {
     pub fn watched(&self, value: Value<'a>) -> Value<'a> {
         if self.index.counts {
             let watch = |gone: &super::value::Gone<'a>, ty: &super::ty::Ty| {
-                if self.index.has(&ty.name, "Drop") {
+                let keeps = matches!(ty.foreign(), Some("BufWriter" | "LineWriter"));
+                if keeps || self.index.has(&ty.name, "Drop") {
                     let _ = gone.set(self.gone.clone());
                 }
             };
@@ -43,6 +44,12 @@ impl<'a> Machine<'a> {
                     self.function(&function, vec![value.clone()], &super::ty::ANY)
             {
                 return Err(Exit::Stop(reason));
+            }
+            // One of these writes what it still keeps.
+            if let Value::Struct(it) = &value
+                && it.ty.foreign().is_some()
+            {
+                self.empties_out(it)?.ok();
             }
             // And after it, what it had.
             drop(value);

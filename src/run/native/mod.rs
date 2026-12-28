@@ -8,6 +8,7 @@ mod function;
 mod gpui;
 pub mod hash;
 mod hold;
+pub mod io;
 mod iter;
 mod list;
 mod number;
@@ -232,9 +233,12 @@ pub fn changes(value: &Value, name: &str) -> bool {
                 || name.starts_with("rotate")
                 || name.starts_with("fill")
                 || name.starts_with("dedup")
+                || name.starts_with("read")
                 || matches!(
                     name,
                     "push"
+                        | "consume"
+                        | "by_ref"
                         | "push_back"
                         | "push_front"
                         | "pop"
@@ -477,6 +481,9 @@ impl<'a> Machine<'a> {
     ) -> Result<'a> {
         let read = receiver.read();
         if let Some(value) = self.own_method(&read, name, &given)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.io_method(&receiver, &read, name, &given)? {
             return Ok(value);
         }
         // What nobody else has goes to the function whole, and not one more of it.
@@ -895,6 +902,9 @@ impl<'a> Machine<'a> {
     pub fn made_from(&mut self, value: Value<'a>, to: &Ty) -> Result<'a> {
         let name = to.foreign().unwrap_or_default();
         let open = value.open();
+        if let ("Error", Some(error)) = (name, io::made_error(&open)) {
+            return Ok(error);
+        }
         Ok(match name {
             "Rc" | "Arc" => match value.read() {
                 value @ Value::Counted(_) => value,

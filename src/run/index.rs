@@ -292,6 +292,8 @@ impl<'ast> Visit<'ast> for Counts {
             "try_unwrap",
             "make_mut",
             "Weak",
+            "BufWriter",
+            "LineWriter",
         ];
         let mut segments = it.segments.iter();
         self.0 |= segments.any(|it| names.iter().any(|name| it.ident == name));

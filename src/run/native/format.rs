@@ -94,6 +94,11 @@ impl<'a> Machine<'a> {
         }
         let value = value.open();
         if value.ty().is_some() {
+            match super::io::told(&value) {
+                Some(Ok(text)) => return Ok(Some(pad(text, spec, false))),
+                Some(Err(inside)) => return self.shown(&inside, spec),
+                None => {}
+            }
             if let Some(text) = fault_text(&value) {
                 return Ok(Some(pad(text, spec, false)));
             }
@@ -157,6 +162,13 @@ impl<'a> Machine<'a> {
         let around = |start: &str, texts: Vec<String>, end: &str| {
             Some(joined(start, texts, end, spec.alternate))
         };
+        if let Some((start, inside, end)) = super::io::debugged(&value) {
+            let inside = match inside {
+                Some(inside) => self.debugged(&inside, spec)?,
+                None => Some(String::new()),
+            };
+            return Ok(inside.map(|it| start + &it + end));
+        }
         if value.ty().is_some()
             && let Some(text) = self.written_by(&value, "Debug", spec)?
         {

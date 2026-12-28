@@ -6,7 +6,9 @@ pub fn lines() -> Vec<String> {
     let mut f = vec![0; 3]; f.fill(4); f.resize(5, 1); f[1..3].copy_from_slice(&[7, 8]); let mut g = vec![1.5, -0.5, 3.0]; g.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let mut h = vec![1, 2, 3, 4]; for pair in h.chunks_exact_mut(2) { pair.swap(0, 1); } h.reverse(); let mut k = vec![1, 2]; let mut l = vec![3]; k.append(&mut l); k.splice(0..1, [9, 9]);
     let sorted = { let mut it = list.clone(); it.sort(); it };
+    let mut part = [1, 2, 3, 4]; for it in &mut part[1..3] { *it *= 10; }
     vec![
+        format!("{part:?}"),
         format!("{:?} {:?} {:?} {:?}", &list[1..3], &list[..2], &list[4..], &list[..=1]),
         format!("{:?} {:?} {:?}", list.first(), list.last(), list.get(10)),
         format!("{:?} {:?}", list.get(1..3), list.get(4..9)),

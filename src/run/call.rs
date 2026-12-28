@@ -306,6 +306,12 @@ impl<'a> Machine<'a> {
             let unit = Ty::new(TUPLE, Vec::new());
             return Ty::new("Result", vec![unit, Ty::new("Error", Vec::new())]);
         }
+        if names.ends_with(&["io".into(), "Result".into()]) {
+            let mut args = args;
+            args.resize(1, ANY.clone());
+            args.push(Ty::new("Error", Vec::new()));
+            return Ty::new("Result", args);
+        }
         Ty::new(&names[names.len() - 1], args)
     }
 
