@@ -23,9 +23,10 @@ pub fn measure(value: &Value) -> Option<f64> {
 
 fn whole_result(name: &str, a: i128, b: i128, whole: Whole) -> Option<i128> {
     let shift = |b: i128| {
-        u32::try_from(b)
-            .ok()
-            .filter(|it| *it < whole.bits().max(64))
+        u32::try_from(b).ok().filter(|it| match whole {
+            Whole::Any => *it < 64,
+            _ => *it < whole.bits(),
+        })
     };
     let result = match name {
         "add" => a.checked_add(b),

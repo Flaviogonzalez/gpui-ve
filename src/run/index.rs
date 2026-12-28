@@ -29,6 +29,8 @@ pub struct Index<'a> {
     widely: BTreeMap<String, Vec<(BTreeSet<String>, Function<'a>)>>,
     /// Whether something of the code depends on who has each thing and until when.
     pub counts: bool,
+    /// Whether who has each `RefCell` matters.
+    pub borrows: bool,
 }
 
 /// Where it is, its type and what it is worth.
@@ -68,8 +70,9 @@ impl<'a> Index<'a> {
             widely: BTreeMap::new(),
             wide_constants: Vec::new(),
             counts: false,
+            borrows: false,
         };
-        let mut counts = Counts(false);
+        let mut counts = Counts::default();
         for (module, content) in &source.modules {
             for item in &content.items {
                 if module.first().is_none_or(|it| it != "std") {
@@ -118,7 +121,8 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        index.counts = counts.0;
+        index.counts = counts.counts || counts.borrows;
+        index.borrows = counts.borrows;
         index
     }
 
@@ -323,18 +327,24 @@ impl<'a> Index<'a> {
 }
 
 /// Looks for what depends on when each thing is let go.
-struct Counts(bool);
+#[derive(Default)]
+struct Counts {
+    counts: bool,
+    /// It asks if someone has a `RefCell`.
+    borrows: bool,
+}
 
 impl<'ast> Visit<'ast> for Counts {
     fn visit_item_impl(&mut self, it: &'ast syn::ItemImpl) {
         let of = it.trait_.as_ref();
-        self.0 |= of.is_some_and(|(_, path, _)| path.is_ident("Drop"));
+        self.counts |= of.is_some_and(|(_, path, _)| path.is_ident("Drop"));
         syn::visit::visit_item_impl(self, it);
     }
 
     fn visit_expr_method_call(&mut self, it: &'ast syn::ExprMethodCall) {
         let names = ["try_lock", "try_read", "try_write", "is_poisoned"];
-        self.0 |= names.iter().any(|name| it.method == name);
+        self.counts |= names.iter().any(|name| it.method == name);
+        self.borrows |= it.method == "try_borrow" || it.method == "try_borrow_mut";
         syn::visit::visit_expr_method_call(self, it);
     }
 
@@ -342,7 +352,7 @@ impl<'ast> Visit<'ast> for Counts {
         let text = quote::quote!(#it).to_string();
         let names = ["thread", "mpsc"];
         let mut words = text.split(|it: char| !it.is_alphanumeric() && it != '_');
-        self.0 |= words.any(|word| names.contains(&word));
+        self.counts |= words.any(|word| names.contains(&word));
     }
 
     fn visit_path(&mut self, it: &'ast syn::Path) {
@@ -358,7 +368,7 @@ impl<'ast> Visit<'ast> for Counts {
             "mpsc",
         ];
         let mut segments = it.segments.iter();
-        self.0 |= segments.any(|it| names.iter().any(|name| it.ident == name));
+        self.counts |= segments.any(|it| names.iter().any(|name| it.ident == name));
         syn::visit::visit_path(self, it);
     }
 }

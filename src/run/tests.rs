@@ -283,3 +283,70 @@ fn rust_that_is_not_about_the_interface_is_followed() {
     assert_eq!(error("banana"), json!([{ "text": "no `:`" }]));
     assert_eq!(error("banana:x"), json!([{ "text": "bad \"x\"" }]));
 }
+
+/// A project whose files are read, and that is as it was after a component writes in it.
+#[test]
+fn the_files_of_the_project_are_only_read() {
+    let folder = std::env::temp_dir().join(format!("gpui-ve-project-{}", std::process::id()));
+    let code = folder.join("app/src/components");
+    std::fs::create_dir_all(&code).unwrap();
+    std::fs::create_dir_all(folder.join("app/notes")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+    write("secret.txt", "not of the project");
+    write("app/Cargo.toml", "");
+    write("app/notes/a.txt", "one");
+    write("app/src/components/b.txt", "two");
+    write("app/src/components/mod.rs", "pub mod part;");
+    write(
+        "app/src/components/part.rs",
+        r#"
+        use gpui::*;
+        use std::{fs, path::Path};
+        #[derive(IntoElement)]
+        pub struct Part { of: SharedString }
+        impl Part {
+            pub fn new(of: impl Into<SharedString>) -> Self { Self { of: of.into() } }
+        }
+        impl RenderOnce for Part {
+            fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+                let own = fs::read_to_string("notes/a.txt").unwrap();
+                fs::write("notes/a.txt", "changed").unwrap();
+                fs::write("notes/new.txt", "new").unwrap();
+                let now = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("notes/a.txt"));
+                div()
+                    .child(own)
+                    .child(now.unwrap())
+                    .child(include_str!("b.txt"))
+                    .child(fs::read_dir("notes").unwrap().count().to_string())
+                    .child(format!("{:?}", fs::read("../secret.txt").map_err(|it| it.kind())))
+                    .child(file!())
+            }
+        }
+        "#,
+    );
+    let program = Program::open(&folder.join("app/src"), &[]).unwrap();
+    let (components, _) = program.describe("components");
+    let program = program.plain();
+    let runner = Runner::new(&program, "crate::registry::init");
+    let drawn = runner.draw(&components[0], &BTreeMap::new());
+    let text = json!(drawn.body).to_string();
+    let files = std::fs::read_dir(folder.join("app/notes")).unwrap().count();
+    let kept = std::fs::read_to_string(folder.join("app/notes/a.txt")).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!((files, &kept[..]), (1, "one"));
+    for part in [
+        "\"one\"",
+        "\"changed\"",
+        "\"two\"",
+        "\"2\"",
+        "Err(NotFound)",
+        "part.rs",
+    ] {
+        assert!(
+            text.contains(part),
+            "{part} is not in {text} {:?}",
+            drawn.notes
+        );
+    }
+    assert!(!text.contains("not of the project"));
+}

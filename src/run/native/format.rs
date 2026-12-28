@@ -278,7 +278,13 @@ impl<'a> Machine<'a> {
             Value::Weak(_) => Some("(Weak)".into()),
             Value::Cell(cell) => {
                 let inside = cell.value.borrow().clone();
+                let is_taken = cell.lock.writer.get().is_some();
+                let is_poisoned = cell.lock.is_poisoned.get();
                 match (cell.ty, self.debugged(&inside, spec)?) {
+                    ("RefCell", _) if is_taken => Some("RefCell { value: <borrowed> }".into()),
+                    (ty @ ("Mutex" | "RwLock"), _) if is_taken => Some(format!(
+                        "{ty} {{ data: <locked>, poisoned: {is_poisoned}, .. }}"
+                    )),
                     (_, None) => None,
                     (ty, Some(text)) if ty.starts_with("Atomic") => Some(text),
                     ("OnceCell" | "OnceLock", Some(text)) => {
@@ -288,9 +294,9 @@ impl<'a> Machine<'a> {
                         };
                         text.and_then(|it| around(&format!("{}(", cell.ty), vec![it], ")"))
                     }
-                    (ty @ ("Mutex" | "RwLock"), Some(text)) => {
-                        Some(format!("{ty} {{ data: {text}, poisoned: false, .. }}"))
-                    }
+                    (ty @ ("Mutex" | "RwLock"), Some(text)) => Some(format!(
+                        "{ty} {{ data: {text}, poisoned: {is_poisoned}, .. }}"
+                    )),
                     (ty, Some(text)) => {
                         around(&format!("{ty} {{ "), vec![format!("value: {text}")], " }")
                     }

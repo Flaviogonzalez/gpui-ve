@@ -89,6 +89,8 @@ pub struct Machine<'a> {
     /// Whether a type says which parts of it are references.
     pub(super) keeps_references: bool,
     pub threads: Threads<'a>,
+    /// Where the code said that it is.
+    pub folder: Option<String>,
     pub(super) steps: usize,
     pub(super) depth: usize,
 }
@@ -108,6 +110,7 @@ impl<'a> Machine<'a> {
             memory: Memory::default(),
             keeps_references: false,
             threads: Threads::default(),
+            folder: None,
             steps: 0,
             depth: 0,
         }
@@ -1264,7 +1267,25 @@ impl<'a> Machine<'a> {
                 _ => {}
             }
         }
-        Ok(native::arithmetic(name, &left, &right))
+        let given = native::arithmetic(name, &left, &right);
+        // Only when what they are is known: a `1` alone could be of any.
+        if let (Value::Unknown, Value::Integer(_, one), Value::Integer(_, other)) =
+            (&given, &left, &right)
+            && one.with(*other) != Whole::Any
+        {
+            let what = match name {
+                "add" => "add",
+                "sub" => "subtract",
+                "mul" => "multiply",
+                "div" => "divide",
+                "shl" => "shift left",
+                "shr" => "shift right",
+                _ => return Ok(given),
+            };
+            let text = format!("attempt to {what} with overflow");
+            return self.panics(Value::str(text));
+        }
+        Ok(given)
     }
 }
 

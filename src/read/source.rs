@@ -17,11 +17,18 @@ use syn::{
 use super::macros::Macros;
 
 /// What `run/std/mod.rs` says.
-const STD: [(&str, &str); 8] = [
+const STD: [(&str, &str); 15] = [
+    ("cell", include_str!("../run/std/cell.rs")),
+    ("env", include_str!("../run/std/env.rs")),
     ("ffi", include_str!("../run/std/ffi.rs")),
+    ("fmt", include_str!("../run/std/fmt.rs")),
+    ("fs", include_str!("../run/std/fs.rs")),
     ("net", include_str!("../run/std/net.rs")),
     ("num", include_str!("../run/std/num.rs")),
     ("panic", include_str!("../run/std/panic.rs")),
+    ("path", include_str!("../run/std/path.rs")),
+    ("process", include_str!("../run/std/process.rs")),
+    ("slice", include_str!("../run/std/slice.rs")),
     ("str", include_str!("../run/std/str.rs")),
     ("sync", include_str!("../run/std/sync.rs")),
     ("sync::mpsc", include_str!("../run/std/mpsc.rs")),
@@ -94,12 +101,21 @@ pub struct Source {
     /// The modules of the catalog, by their path. Those of another crate start with its name.
     pub modules: BTreeMap<Name, Module>,
     pub crates: BTreeSet<String>,
+    /// Where each module was read.
+    pub files: BTreeMap<Name, PathBuf>,
+    /// The folder with the `Cargo.toml`.
+    pub project: Option<PathBuf>,
 }
 
 impl Source {
     /// Reads the folders of `root` that have a `mod.rs`. Each one is a module of the crate.
     pub fn open(root: &Path) -> io::Result<Self> {
-        let mut source = Self::default();
+        let whole = std::path::absolute(root)?;
+        let project = whole.ancestors().find(|it| it.join("Cargo.toml").is_file());
+        let mut source = Self {
+            project: project.map(Path::to_owned),
+            ..Self::default()
+        };
         for entry in fs::read_dir(root)? {
             let folder = entry?.path();
             let file = folder.join("mod.rs");
@@ -160,6 +176,23 @@ impl Source {
         }
     }
 
+    /// The file that a module is written in.
+    pub fn file_of(&self, module: &[String]) -> Option<PathBuf> {
+        let mut around = (0..=module.len()).rev();
+        let file = around.find_map(|it| self.files.get(&module[..it]))?;
+        std::path::absolute(file).ok()
+    }
+
+    /// The same, as the compiler says it.
+    pub fn short_file_of(&self, module: &[String]) -> String {
+        let Some(whole) = self.file_of(module) else {
+            return String::new();
+        };
+        let project = self.project.as_deref().unwrap_or(Path::new(""));
+        let inside = whole.strip_prefix(project).unwrap_or(&whole);
+        inside.to_string_lossy().into_owned()
+    }
+
     /// Whether a name is of the catalog, and not of another crate.
     pub fn is_own(&self, name: &[String]) -> bool {
         self.crate_of(name).is_empty()
@@ -170,6 +203,7 @@ impl Source {
         let parsed = syn::parse_file(&text)
             .map_err(|error| io::Error::other(format!("{}: {error}", file.display())))?;
         let is_root = name.len() == 1 && !self.is_own(&name);
+        self.files.insert(name.clone(), file.to_owned());
         for declared in self.add(name.clone(), parsed.items) {
             // A module of tests or of another platform may be missing.
             if let Some(file) = declared.find(file, is_root) {

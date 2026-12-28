@@ -1,7 +1,10 @@
 //! Changes the macros of the standard library for the code they stand for, so that following them
 //! is following that code.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use proc_macro2::TokenStream;
 use syn::{
@@ -9,6 +12,7 @@ use syn::{
     parse::{ParseStream, Parser},
     parse_quote,
     punctuated::Punctuated,
+    spanned::Spanned,
     visit_mut::{self, VisitMut},
 };
 
@@ -20,6 +24,9 @@ use crate::read::{
 pub struct Plain<'a> {
     pub macros: &'a Macros,
     pub module: &'a Name,
+    pub file: String,
+    pub whole_file: Option<PathBuf>,
+    pub project: Option<PathBuf>,
     /// The names that the module already has.
     pub names: BTreeSet<String>,
     /// What was inside of a function, and goes to its module.
@@ -32,6 +39,14 @@ impl VisitMut for Plain<'_> {
             && let Some(plain) = self.plain(&call.mac)
         {
             *expression = plain;
+        }
+        // Who calls a `#[track_caller]` is not known here.
+        if let Expr::Call(call) = expression
+            && let Expr::Path(path) = &*call.func
+            && segments(&path.path).ends_with(&["Location".into(), "caller".into()])
+        {
+            let (file, line, col) = self.spot(path);
+            *expression = parse_quote! { __location(#file, #line, #col) };
         }
         visit_mut::visit_expr_mut(self, expression);
     }
@@ -69,6 +84,9 @@ impl<'a> Plain<'a> {
         Self {
             macros,
             module,
+            file: String::new(),
+            whole_file: None,
+            project: None,
             names: BTreeSet::new(),
             lifted: Vec::new(),
         }
@@ -109,10 +127,76 @@ impl<'a> Plain<'a> {
         self.lifted.extend(items);
     }
 
+    /// Where some code is written.
+    fn spot(&self, it: &impl Spanned) -> (&str, u32, u32) {
+        let start = it.span().start();
+        (&self.file, start.line as u32, start.column as u32 + 1)
+    }
+
+    /// The text of an expression that the compiler has to know: a literal, or one of its macros.
+    fn text(&self, it: &Expr) -> Option<String> {
+        match it {
+            Expr::Lit(it) => Some(match &it.lit {
+                syn::Lit::Str(it) => it.value(),
+                syn::Lit::Int(it) => it.base10_digits().to_owned(),
+                syn::Lit::Float(it) => it.base10_digits().to_owned(),
+                syn::Lit::Bool(it) => it.value.to_string(),
+                syn::Lit::Char(it) => it.value().to_string(),
+                _ => return None,
+            }),
+            Expr::Macro(it) => self.literal(&it.mac),
+            _ => None,
+        }
+    }
+
+    fn literal(&self, call: &syn::Macro) -> Option<String> {
+        let all = arguments(call.tokens.clone())?;
+        match &segments(&call.path).pop()?[..] {
+            "concat" => all.iter().map(|it| self.text(it)).collect(),
+            // The rest are of when it is compiled.
+            "env" | "option_env" => match &self.text(all.first()?)?[..] {
+                "CARGO_MANIFEST_DIR" => Some(self.project.as_ref()?.to_string_lossy().into()),
+                _ => None,
+            },
+            "stringify" => Some(call.tokens.to_string()),
+            "file" => Some(self.file.clone()),
+            "line" => Some(self.spot(&call.path).1.to_string()),
+            _ => None,
+        }
+    }
+
     fn plain(&self, call: &syn::Macro) -> Option<Expr> {
         let name = segments(&call.path).pop()?;
         let tokens = call.tokens.clone();
+        let (file, line, col) = self.spot(&call.path);
         match name.as_str() {
+            "env" | "option_env" | "concat" => {
+                let is_maybe = name == "option_env";
+                match self.literal(call) {
+                    Some(text) if is_maybe => Some(parse_quote! { Some(#text) }),
+                    None if is_maybe => Some(parse_quote! { None }),
+                    text => text.map(|text| parse_quote! { #text }),
+                }
+            }
+            "include_str" | "include_bytes" => {
+                let path = self.text(arguments(tokens)?.first()?)?;
+                let path = self.whole_file.as_ref()?.parent()?.join(path);
+                if name == "include_str" {
+                    let text = std::fs::read_to_string(path).ok()?;
+                    return Some(parse_quote! { #text });
+                }
+                let bytes = std::fs::read(path).ok()?;
+                let bytes = proc_macro2::Literal::byte_string(&bytes);
+                Some(parse_quote! { #bytes })
+            }
+            "line" => Some(parse_quote! { #line }),
+            "column" => Some(parse_quote! { #col }),
+            "file" => Some(parse_quote! { #file }),
+            "module_path" => {
+                let path = ["crate".to_owned()].into_iter().chain(self.module.clone());
+                let path = path.collect::<Vec<_>>().join("::");
+                Some(parse_quote! { #path })
+            }
             "vec" | "smallvec" => syn::parse2(quote::quote! { vec([#tokens]) }).ok(),
             "matches" => matches.parse2(tokens).ok(),
             "addr_of" => syn::parse2(quote::quote! { &raw const #tokens }).ok(),
@@ -160,22 +244,6 @@ impl<'a> Plain<'a> {
                     ::std::task::Poll::Pending => return ::std::task::Poll::Pending,
                 }
             }),
-            "concat" => {
-                let texts = arguments(tokens)?.into_iter();
-                let texts = texts.map(|it| match it {
-                    Expr::Lit(it) => Some(match it.lit {
-                        syn::Lit::Str(it) => it.value(),
-                        syn::Lit::Char(it) => it.value().to_string(),
-                        syn::Lit::Int(it) => it.base10_digits().to_owned(),
-                        syn::Lit::Float(it) => it.base10_digits().to_owned(),
-                        syn::Lit::Bool(it) => it.value.to_string(),
-                        _ => return None,
-                    }),
-                    _ => None,
-                });
-                let text: String = texts.collect::<Option<_>>()?;
-                Some(parse_quote! { #text })
-            }
             "stringify" => {
                 let text = tokens.to_string();
                 Some(parse_quote! { #text })
@@ -192,7 +260,7 @@ impl<'a> Plain<'a> {
                     _ => "not implemented",
                 };
                 let said = said(tokens, start)?;
-                Some(parse_quote! { panic(#said) })
+                Some(parse_quote! { __panic(#said, #file, #line, #col) })
             }
             "assert" | "debug_assert" => {
                 let mut all = arguments(tokens)?.into_iter();
@@ -205,7 +273,7 @@ impl<'a> Plain<'a> {
                     }
                     false => said(quote::quote! { #(#rest),* }, "")?,
                 };
-                Some(parse_quote! { if !(#holds) { panic(#said) } })
+                Some(parse_quote! { if !(#holds) { __panic(#said, #file, #line, #col) } })
             }
             "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
                 let mut both = arguments(tokens)?.into_iter();
@@ -222,7 +290,10 @@ impl<'a> Plain<'a> {
                 Some(parse_quote! {
                     match (&#one, &#other) {
                         (left, right) => if (*left == *right) != #is_equal {
-                            panic(format!("{}\n  left: {:?}\n right: {:?}", #said, left, right))
+                            __panic(
+                                format!("{}\n  left: {:?}\n right: {:?}", #said, left, right),
+                                #file, #line, #col
+                            )
                         }
                     }
                 })

@@ -712,3 +712,39 @@ impl fmt::Display for AddrParseError {
 }
 
 impl Error for AddrParseError {}
+
+/// Nobody answers: the network is not looked at.
+#[derive(Debug)]
+pub struct TcpStream(());
+
+#[derive(Debug)]
+pub struct TcpListener(());
+
+#[derive(Debug)]
+pub struct UdpSocket(());
+
+fn nobody<T>() -> std::io::Result<T> {
+    Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable))
+}
+
+impl TcpStream {
+    pub fn connect<A>(_: A) -> std::io::Result<TcpStream> {
+        nobody()
+    }
+
+    pub fn connect_timeout(_: &SocketAddr, _: std::time::Duration) -> std::io::Result<TcpStream> {
+        nobody()
+    }
+}
+
+impl TcpListener {
+    pub fn bind<A>(_: A) -> std::io::Result<TcpListener> {
+        nobody()
+    }
+}
+
+impl UdpSocket {
+    pub fn bind<A>(_: A) -> std::io::Result<UdpSocket> {
+        nobody()
+    }
+}

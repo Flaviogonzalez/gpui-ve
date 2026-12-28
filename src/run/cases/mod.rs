@@ -56,6 +56,7 @@ cases!(
     tasks,
     text,
     threads,
+    files,
     time,
     values,
 );
