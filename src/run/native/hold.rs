@@ -284,6 +284,18 @@ impl<'a> Machine<'a> {
         let is_lock = matches!(cell.ty, "Mutex" | "RwLock");
         let is_once = matches!(cell.ty, "OnceCell" | "OnceLock");
         let is_atomic = cell.ty.starts_with("Atomic");
+        if self.index.borrows && cell.ty == "RefCell" {
+            let given = match name {
+                "borrow" => self.borrow(cell, false, false)?,
+                "borrow_mut" => self.borrow(cell, true, false)?,
+                "try_borrow" => self.borrow(cell, false, true)?,
+                "try_borrow_mut" => self.borrow(cell, true, true)?,
+                _ => Value::Unknown,
+            };
+            if !matches!(given, Value::Unknown) {
+                return Ok(Some(given));
+            }
+        }
         // Who has it only matters if someone else can want it.
         if is_lock && self.index.counts {
             let given = match name {

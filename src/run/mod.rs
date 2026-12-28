@@ -9,6 +9,7 @@ mod call;
 #[cfg(test)]
 mod cases;
 mod compare;
+mod disk;
 mod eval;
 mod generic;
 mod gone;
@@ -89,8 +90,18 @@ impl Program {
     pub fn plain(mut self) -> Self {
         self.source.add_std();
         let macros = self.source.macros();
+        let modules = self.source.modules.keys().cloned();
+        let files: BTreeMap<Name, _> = modules
+            .map(|it| {
+                let files = (self.source.short_file_of(&it), self.source.file_of(&it));
+                (it, files)
+            })
+            .collect();
+        let project = self.source.project.clone();
         for (module, content) in &mut self.source.modules {
             let mut plain = plain::Plain::new(&macros, module);
+            (plain.file, plain.whole_file) = files.get(module).cloned().unwrap_or_default();
+            plain.project.clone_from(&project);
             let locals = content.items.extract_if(.., |item| match item {
                 syn::Item::Macro(it) => it.mac.path.is_ident("thread_local"),
                 _ => false,

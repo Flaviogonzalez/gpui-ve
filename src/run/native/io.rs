@@ -50,6 +50,9 @@ kinds! {
     AddrInUse AddrNotAvailable BrokenPipe AlreadyExists WouldBlock InvalidInput InvalidData
     TimedOut WriteZero Interrupted Unsupported UnexpectedEof OutOfMemory Other NotADirectory
     IsADirectory DirectoryNotEmpty StorageFull NotSeekable ResourceBusy Deadlock
+    HostUnreachable NetworkUnreachable NetworkDown ReadOnlyFilesystem StaleNetworkFileHandle
+    QuotaExceeded FileTooLarge ExecutableFileBusy CrossesDevices TooManyLinks InvalidFilename
+    ArgumentListTooLong
 }
 
 fn kind<'a>(name: &str) -> Value<'a> {
@@ -108,7 +111,7 @@ pub fn debugged<'a>(value: &Value<'a>) -> Option<(String, Option<Value<'a>>, &'s
     })
 }
 
-fn list<'a>(bytes: &[u8]) -> Value<'a> {
+pub fn list<'a>(bytes: &[u8]) -> Value<'a> {
     let bytes = bytes.iter();
     Value::list(bytes.map(|it| Value::Integer((*it).into(), Whole::U8)))
 }

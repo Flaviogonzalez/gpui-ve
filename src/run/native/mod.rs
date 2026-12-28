@@ -35,6 +35,7 @@ pub use self::{
     function::default_of,
     gpui::structure,
     hold::{atomic, cell_of, is_around},
+    io::list as list_of,
     number::{arithmetic, measure},
     task::{failed, polled, source, tried},
     written::path_text,
@@ -744,6 +745,17 @@ impl<'a> Machine<'a> {
             Value::Iter(_) => self.iter_method(read.clone(), name, &given, turbofish, want)?,
             Value::Range(range) => match (name, &given[..]) {
                 ("contains", [value]) => Some(Value::Bool(self.contains(read, value)?)),
+                ("start_bound" | "end_bound", []) => {
+                    let (end, how) = match (name, range.is_closed) {
+                        ("start_bound", _) => (&range.start, "Included"),
+                        (_, true) => (&range.end, "Included"),
+                        _ => (&range.end, "Excluded"),
+                    };
+                    Some(match end {
+                        Some(end) => made("Bound", how, vec![("0".into(), end.clone())]),
+                        None => made("Bound", "Unbounded", Vec::new()),
+                    })
+                }
                 ("start", []) => range.start.clone(),
                 ("end", []) => range.end.clone(),
                 ("into_inner", []) => {

@@ -112,6 +112,11 @@ impl<'a> Machine<'a> {
         if let Some(value) = self.thread_function(last, &places)? {
             return Ok(value);
         }
+        if last.starts_with("__")
+            && let Some(value) = self.disk_function(last, &given)?
+        {
+            return Ok(value);
+        }
         if let Some(value) = self.panic_function(last, &given, want)? {
             return Ok(value);
         }
@@ -295,6 +300,12 @@ impl<'a> Machine<'a> {
                     }
                 }))
             }
+            // Only a part of what is borrowed.
+            (Some("Ref" | "RefMut" | "MutexGuard"), "map", [_, by]) => {
+                let whole = places[0].clone();
+                self.call(by, vec![whole], want)?
+            }
+            (Some("Ref"), "clone", [it]) => it.clone(),
             (Some("Box" | "Pin"), "new" | "pin" | "from" | "leak", [value]) => value.clone(),
             (Some(ty), "new", [value]) if ty.starts_with("NonZero") => {
                 let whole = number::not_zero_in(of);
@@ -327,10 +338,6 @@ impl<'a> Machine<'a> {
             (Some("str"), "from_str", _) | (Some(_), "from_str", _) => {
                 let asked = Ty::new(super::TRY, vec![of.clone()]);
                 self.method(given.remove(0), "parse", Vec::new(), of, &asked)?
-            }
-            (Some("fs" | "env" | "process" | "File" | "TcpStream" | "Command"), ..) => {
-                self.note("what the machine has is not looked at");
-                Value::Unknown
             }
             (Some(ty), ..) if is_type(ty) && is_type(last) => {
                 let fields = given.into_iter().enumerate();

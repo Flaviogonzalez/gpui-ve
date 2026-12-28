@@ -20,7 +20,7 @@ use std::{
 use super::{
     Runner,
     eval::{Exit, Machine, Result},
-    ty::{ANY, Ty},
+    ty::{ANY, Ty, Whole},
     value::{Cell, Guard, Place, Range, Value},
     wait::Running,
 };
@@ -360,6 +360,32 @@ impl<'a> Machine<'a> {
     }
 
     /// What `lock`, `read`, `write` and the ones that only try give.
+    /// A `RefCell` that says if someone has it.
+    pub fn borrow(&mut self, cell: &Rc<Cell<'a>>, is_write: bool, only_tries: bool) -> Result<'a> {
+        let is_written = cell.lock.writer.get().is_some();
+        if is_written || is_write && cell.lock.readers.get() > 0 {
+            if !only_tries {
+                return self.panics(Value::text(match is_write {
+                    true => "RefCell already borrowed",
+                    false => "RefCell already mutably borrowed",
+                }));
+            }
+            let name = if is_write {
+                "BorrowMutError"
+            } else {
+                "BorrowError"
+            };
+            let error = Value::structure(Ty::of_std("cell", name), Vec::new());
+            return Ok(Value::error(error));
+        }
+        let place = self.had_by(cell, is_write);
+        Ok(if only_tries {
+            Value::good(place)
+        } else {
+            place
+        })
+    }
+
     pub fn lock(&mut self, cell: &Rc<Cell<'a>>, is_write: bool, only_tries: bool) -> Result<'a> {
         let me = self.threads.now;
         // One that this same thread has would wait for ever, but maybe it is only that nobody
@@ -382,19 +408,7 @@ impl<'a> Machine<'a> {
             }
             self.wait_until(None, |_| Ok(is_free(cell, true)))?;
         }
-        match is_write {
-            true => cell.lock.writer.set(Some(me)),
-            false => cell.lock.readers.update(|it| it + 1),
-        }
-        let guard = Guard {
-            cell: cell.clone(),
-            is_write,
-            is_gone: Flag::new(false),
-            is_panicking: self.threads.is_panicking.clone(),
-            was_panicking: self.threads.is_panicking.get(),
-        };
-        let place = Place::Guard(cell.value.clone(), guard);
-        let place = Value::Place(Rc::new(place));
+        let place = self.had_by(cell, is_write);
         if !cell.lock.is_poisoned.get() {
             return Ok(Value::good(place));
         }
@@ -407,6 +421,22 @@ impl<'a> Machine<'a> {
             }
             false => error,
         }))
+    }
+
+    fn had_by(&self, cell: &Rc<Cell<'a>>, is_write: bool) -> Value<'a> {
+        match is_write {
+            true => cell.lock.writer.set(Some(self.threads.now)),
+            false => cell.lock.readers.update(|it| it + 1),
+        }
+        let guard = Guard {
+            cell: cell.clone(),
+            is_write,
+            is_gone: Flag::new(false),
+            is_panicking: self.threads.is_panicking.clone(),
+            was_panicking: self.threads.is_panicking.get(),
+        };
+        let place = Place::Guard(cell.value.clone(), guard);
+        Value::Place(Rc::new(place))
     }
 
     fn made_of_std(&self, ty: Ty, name: &str, fields: super::value::Fields<'a>) -> Value<'a> {
@@ -425,9 +455,17 @@ impl<'a> Machine<'a> {
 
     /// The program would stop there, unless someone catches it.
     pub fn panics(&mut self, with: Value<'a>) -> Result<'a> {
+        self.panics_at(with, None)
+    }
+
+    fn panics_at(&mut self, with: Value<'a>, at: Option<Value<'a>>) -> Result<'a> {
         if let Some(hook) = self.threads.hook.clone() {
             let ty = Ty::of_std("panic", "PanicHookInfo");
-            let info = Value::structure(ty, vec![("payload".into(), with.clone())]);
+            let fields = vec![
+                ("payload".into(), with.clone()),
+                ("location".into(), Value::option(at)),
+            ];
+            let info = Value::structure(ty, fields);
             self.call(&hook, vec![info], &ANY)?;
         }
         self.threads.is_panicking.set(true);
@@ -443,6 +481,10 @@ impl<'a> Machine<'a> {
         Ok(Some(match (name, given) {
             ("panic", []) => return self.panics(Value::str("explicit panic")).map(Some),
             ("panic" | "panic_any", [with]) => return self.panics(with.read()).map(Some),
+            ("__panic", [with, at @ ..]) => {
+                return self.panics_at(with.read(), Some(location(at))).map(Some);
+            }
+            ("__location", at) => location(at),
             ("resume_unwind", [with]) => {
                 self.threads.is_panicking.set(true);
                 return Err(Exit::Panic(with.read()));
@@ -478,6 +520,18 @@ impl Threads<'_> {
     fn is_ending(&self) -> bool {
         self.all[0].is_done
     }
+}
+
+fn location<'a>(at: &[Value<'a>]) -> Value<'a> {
+    let names = ["file", "line", "col"].into_iter();
+    let fields = names.zip(at).map(|(name, it)| {
+        let it = match it.read() {
+            Value::Integer(it, _) => Value::Integer(it, Whole::U32),
+            it => it,
+        };
+        (name.to_owned(), it)
+    });
+    Value::structure(Ty::of_std("panic", "Location"), fields.collect())
 }
 
 /// The index that a list doesn't have.
