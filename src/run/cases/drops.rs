@@ -399,6 +399,20 @@ pub fn lines() -> Vec<String> {
     let more = vec![panel.more];
     lines.push(format!("{} {} {:?}", Rc::strong_count(&data), Rc::strong_count(&more[0]), Rc::try_unwrap(data)));
 
+    lines.push(told(|log| {
+        let a = Noisy::new("a", log);
+        let looks = || a.name;
+        log.borrow_mut().push(looks().into());
+        let _b = Noisy::new("b", log);
+    }));
+    lines.push(told(|log| {
+        let a = Noisy::new("a", log);
+        let _b = Noisy::new("b", log);
+        let takes = || a.end();
+        takes();
+        log.borrow_mut().push("after".into());
+    }));
+
     let root = grown();
     let kid = root.down.borrow()[0].clone();
     let up = kid.up.upgrade().map(|it| (it.name, Rc::strong_count(&it)));

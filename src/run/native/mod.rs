@@ -12,6 +12,7 @@ pub mod io;
 mod iter;
 mod list;
 mod number;
+mod task;
 mod text;
 mod written;
 
@@ -33,6 +34,7 @@ pub use self::{
     gpui::structure,
     hold::cell_of,
     number::{arithmetic, measure},
+    task::{failed, polled, source, tried},
 };
 pub use super::pattern::has_ref;
 
@@ -407,6 +409,7 @@ impl<'a> Machine<'a> {
             Value::Option(_) | Value::Tuple(_) | Value::Good(_) | Value::Error(_) => {
                 matches!(of, "Debug" | "PartialEq")
             }
+            Value::Task(_) => matches!(of, "Future" | "IntoFuture"),
             Value::Closure(_) | Value::Function(_) => matches!(of, "Fn" | "FnMut" | "FnOnce"),
             _ => false,
         }
@@ -481,6 +484,9 @@ impl<'a> Machine<'a> {
     ) -> Result<'a> {
         let read = receiver.read();
         if let Some(value) = self.own_method(&read, name, &given)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.task_method(&receiver, &read, name, &given)? {
             return Ok(value);
         }
         if let Some(value) = self.io_method(&receiver, &read, name, &given)? {
@@ -588,6 +594,7 @@ impl<'a> Machine<'a> {
         let found = match read {
             Value::Counted(inside) => match (name, &given[..]) {
                 ("clone", []) => return Ok(read.clone()),
+                ("into", []) => return self.convert(read.clone(), want),
                 _ => return self.method((**inside).clone(), name, given, turbofish, want),
             },
             Value::Weak(weak) => match name {
@@ -902,6 +909,9 @@ impl<'a> Machine<'a> {
     pub fn made_from(&mut self, value: Value<'a>, to: &Ty) -> Result<'a> {
         let name = to.foreign().unwrap_or_default();
         let open = value.open();
+        if name == "Waker" && !matches!(&open, Value::Variant(it) if it.ty.is("Waker")) {
+            return Ok(task::waker(&value.read()));
+        }
         if let ("Error", Some(error)) = (name, io::made_error(&open)) {
             return Ok(error);
         }

@@ -73,7 +73,7 @@ impl Ty {
     /// What is inside of the ones that only hold something.
     pub fn held(&self) -> &Ty {
         match self.foreign() {
-            Some("Box" | "Into" | "AsRef" | "Borrow" | "Cow") => self.arg(0).held(),
+            Some("Box" | "Pin" | "Into" | "AsRef" | "Borrow" | "Cow") => self.arg(0).held(),
             _ => self,
         }
     }

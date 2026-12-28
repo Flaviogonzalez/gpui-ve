@@ -54,6 +54,44 @@ struct Loose(&'static str);
 impl PartialEq for Loose { fn eq(&self, o: &Self) -> bool { self.0.eq_ignore_ascii_case(o.0) } }
 impl PartialEq<str> for Loose { fn eq(&self, o: &str) -> bool { self.0 == o } }
 
+/// What is written once happens once.
+fn once() -> String {
+    let count = std::cell::Cell::new(0);
+    let next = || {
+        count.set(count.get() + 1);
+        count.get() - 1
+    };
+    let mut list = vec![10, 20, 30, 40];
+    let mut lists = vec![Vec::new(), Vec::new(), vec![0; 2]];
+    list[next()] += 1;
+    list[next()] *= 2;
+    lists[next() - 1].push(next());
+    lists[next() - 4].extend([1, 2]);
+    let slot = &mut list[next() - 2];
+    *slot -= 1;
+    if let Some(it) = &mut lists[next() - 4].first_mut() {
+        **it = 9;
+    }
+    match (&mut lists)[next() - 7][0] {
+        ref mut it => *it += 5,
+    }
+    let ref mut last = lists[next() - 6][0];
+    *last += 1;
+    let mut total = 1;
+    total += {
+        total = 10;
+        2
+    };
+    let shared = std::cell::RefCell::new(1);
+    let more = || {
+        *shared.borrow_mut() += 1;
+        5
+    };
+    let other = more();
+    *shared.borrow_mut() += other;
+    format!("{list:?} {lists:?} {} {total} {shared:?}", count.get())
+}
+
 pub fn lines() -> Vec<String> {
     let (a, b) = (V2 { x: 1., y: 2. }, V2 { x: 3., y: 5. });
     let mut c = a;
@@ -91,6 +129,7 @@ pub fn lines() -> Vec<String> {
         format!("{:?}", (1, "z").cmp(&(1, "a"))),
         format!("{} {}", (0..10).contains(&3), (1..=5).contains(&6)),
         format!("{} {} {}", 7 & 3, 6 ^ 3, !0u8),
+        once(),
         format!("{} {}", -7 / 2, -7 % 2),
         format!("{}", true ^ false | false & true),
         format!("{:?} {:?}", 1.0_f64.partial_cmp(&f64::NAN), 2.0_f64.total_cmp(&1.0)),

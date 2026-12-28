@@ -60,7 +60,7 @@ impl<'a> Machine<'a> {
 
     /// The end of some names, the last one first, whatever the code gave there.
     pub fn leave<T>(&mut self, at: &At<'a>, given: Result<'a, T>) -> Result<'a, T> {
-        if self.index.counts && !matches!(given, Err(Exit::Stop(_))) {
+        if self.index.counts && !matches!(given, Err(Exit::Stop(_) | Exit::Wait)) {
             self.sweep()?;
             while let Some(value) = at.leave() {
                 drop(value);
@@ -198,7 +198,9 @@ fn is_only(value: &Value, count: usize) -> bool {
         }
         Value::Variant(it) => {
             Rc::strong_count(it) <= count
-                && (it.gone.get().is_some() || it.fields.iter().any(|it| is_only(&it.1, 1)))
+                && (it.gone.get().is_some()
+                    || it.ty.foreign() == Some("Waker")
+                    || it.fields.iter().any(|it| is_only(&it.1, 1)))
         }
         Value::Option(Some(it)) | Value::Good(it) | Value::Error(it) => {
             Rc::strong_count(it) <= count && is_only(it, 1)
@@ -220,6 +222,8 @@ fn is_only(value: &Value, count: usize) -> bool {
                 && it.code.capture.is_some()
                 && it.at.any(|it| is_only(it, 1))
         }
+        // It is never `Copy`.
+        Value::Task(it) => Rc::strong_count(it) <= count,
         // Of an `Rc`, the ones that it has inside.
         Value::Counted(it) => count == 1 && (Rc::strong_count(it) == 1 || is_only(it, 1)),
         Value::Weak(_) => count == 1,
@@ -234,6 +238,7 @@ pub fn takes_it(name: &str) -> bool {
         || matches!(
             name,
             "expect"
+                | "wake"
                 | "map"
                 | "and_then"
                 | "ok"
