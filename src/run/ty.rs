@@ -5,7 +5,7 @@ use crate::read::source::Name;
 
 /// A type without its references. The ones of the code have their whole path, and the others only
 /// their name.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Ty {
     pub name: Name,
     pub args: Vec<Ty>,
@@ -36,6 +36,22 @@ impl Ty {
 
     pub fn is_any(&self) -> bool {
         self.name.is_empty()
+    }
+
+    /// With what another place says of the same thing.
+    pub fn with(self, other: Self) -> Self {
+        if self.is_any() {
+            return other;
+        }
+        if self.name != other.name {
+            return self;
+        }
+        let count = self.args.len().max(other.args.len());
+        let args = (0..count).map(|it| self.arg(it).clone().with(other.arg(it).clone()));
+        Self {
+            args: args.collect(),
+            name: self.name,
+        }
     }
 
     /// Its name, when it is not of the code.

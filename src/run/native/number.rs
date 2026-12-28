@@ -205,7 +205,14 @@ pub fn fitted<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
 /// `f32::from(number)`, which always fits.
 pub fn widened<'a>(value: &Value<'a>, name: &str) -> Option<Value<'a>> {
     if let Some(float) = Float::of(name) {
-        return value.number().map(|it| Value::Number(it, float));
+        let number = match value {
+            Value::Length(Length::Px(it)) => Some(*it),
+            value => value.number(),
+        };
+        return number.map(|it| Value::Number(it, float));
+    }
+    if name == "Pixels" {
+        return value.number().map(|it| Value::Length(Length::Px(it)));
     }
     let whole = Whole::of(name)?;
     let number = match value {

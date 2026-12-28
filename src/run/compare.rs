@@ -57,6 +57,12 @@ impl<'a> Machine<'a> {
             (Value::Variant(a), Value::Variant(b)) if a.ty.is("Reverse") => {
                 return self.compare(&b.fields[0].1, &a.fields[0].1);
             }
+            (Value::Variant(a), Value::Variant(b)) if a.index != b.index => {
+                match (self.number_of(a), self.number_of(b)) {
+                    (Some(a), Some(b)) => Some(a.cmp(&b)),
+                    _ => Some(a.index.cmp(&b.index)),
+                }
+            }
             (Value::Variant(a), Value::Variant(b)) => match a.index.cmp(&b.index) {
                 Ordering::Equal => {
                     let (a, b) = (values_of(a), values_of(b));

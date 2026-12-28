@@ -35,6 +35,8 @@ cases!(
     format,
     items,
     iterators,
+    later,
+    loom,
     numbers,
     operators,
     options,

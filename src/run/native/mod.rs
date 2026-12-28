@@ -700,6 +700,16 @@ impl<'a> Machine<'a> {
             Value::Element(_) | Value::Style(_) | Value::Struct(_) | Value::Slot(_)
         );
         let is = |it: bool| Some(Value::Bool(it));
+        // An operator by its method.
+        match (name, given) {
+            ("neg" | "not", []) => return Ok(Some(crate::run::eval::negated(name, this.open()))),
+            (
+                "add" | "sub" | "mul" | "div" | "rem" | "bitand" | "bitor" | "bitxor" | "shl"
+                | "shr",
+                [other],
+            ) => return self.operate(name, this.clone(), other.clone()).map(Some),
+            _ => {}
+        }
         if let Value::Variant(it) = this
             && it.ty.is("Ordering")
             && let Some(order) = order_of(this)

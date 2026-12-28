@@ -264,6 +264,8 @@ pub struct At<'a> {
     pub generics: Generics,
     /// What `return` gives here, for `?`.
     pub returns: Rc<Ty>,
+    /// The `impl` it is in.
+    pub block: Option<&'a syn::ItemImpl>,
     scope: Rc<Scope<'a>>,
 }
 
@@ -287,6 +289,7 @@ impl<'a> At<'a> {
             this,
             generics: Generics::default(),
             returns: Rc::default(),
+            block: None,
             scope: Rc::default(),
         }
     }
