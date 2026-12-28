@@ -27,21 +27,27 @@ pub struct Index<'a> {
 }
 
 /// Where it is, its type and what it is worth.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Constant<'a> {
     pub module: &'a Name,
     /// The type it is of, which is its `Self`.
     pub of: Option<&'a Type>,
+    /// The same, where it is asked for.
+    pub this: Option<Rc<Ty>>,
+    pub block: Option<&'a syn::ItemImpl>,
     pub ty: &'a Type,
     pub value: &'a Expr,
 }
+
+/// A type that an `impl` says, with where it is.
+pub type Associated<'a> = (&'a Name, &'a Type, &'a syn::ItemImpl);
 
 #[derive(Default)]
 struct Methods<'a> {
     functions: BTreeMap<String, Vec<Function<'a>>>,
     constants: BTreeMap<String, Constant<'a>>,
     /// The types that its traits ask for, such as the `Item` of an `Iterator`.
-    types: BTreeMap<String, (&'a Name, &'a Type)>,
+    types: BTreeMap<String, Associated<'a>>,
     /// The traits it has.
     has: BTreeSet<String>,
 }
@@ -71,6 +77,8 @@ impl<'a> Index<'a> {
                                     Constant {
                                         module,
                                         of: None,
+                                        this: None,
+                                        block: None,
                                         ty,
                                         value,
                                     },
@@ -152,6 +160,8 @@ impl<'a> Index<'a> {
                     let constant = Constant {
                         module,
                         of,
+                        this: None,
+                        block: Some(block),
                         ty,
                         value,
                     };
@@ -159,7 +169,7 @@ impl<'a> Index<'a> {
                 }
                 ImplItem::Type(item) => {
                     let name = item.ident.to_string();
-                    methods.types.insert(name, (module, &item.ty));
+                    methods.types.insert(name, (module, &item.ty, block));
                 }
                 _ => {}
             }
@@ -201,14 +211,26 @@ impl<'a> Index<'a> {
 
     pub fn constant(&self, ty: &Name, name: &str) -> Option<Constant<'a>> {
         let methods = self.types.get(ty)?;
-        methods.constants.get(name).copied().or_else(|| {
+        methods.constants.get(name).cloned().or_else(|| {
             let mut has = methods.has.iter();
-            has.find_map(|of| self.values.get(&(of.clone(), name.to_owned())).copied())
+            has.find_map(|of| self.values.get(&(of.clone(), name.to_owned())).cloned())
         })
     }
 
-    pub fn ty(&self, of: &Name, name: &str) -> Option<(&'a Name, &'a Type)> {
+    pub fn ty(&self, of: &Name, name: &str) -> Option<Associated<'a>> {
         self.types.get(of)?.types.get(name).copied()
+    }
+
+    /// Whether a name is the one of a trait of the code.
+    pub fn is_trait(&self, module: &Name, path: &[String]) -> bool {
+        let name = self.source.resolve(module, path);
+        name.is_some_and(|name| {
+            let found = self.source.item(&name, |item| match item {
+                Item::Trait(it) if it.ident == *name.last()? => Some(()),
+                _ => None,
+            });
+            found.is_some()
+        })
     }
 
     /// Whether a type has a trait, by its name.

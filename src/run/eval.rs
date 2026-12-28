@@ -11,7 +11,9 @@ use std::{
 use syn::{BinOp, Expr, Lit, Member, Pat, RangeLimits, Stmt, UnOp};
 
 use super::{
+    call::type_of,
     index::Index,
+    later::{Found, Rest},
     native,
     ty::{ANY, Float, Ty, Whole},
     value::{At, Closure, Kind, Place, Range, Shared, Value, Values, item},
@@ -40,7 +42,9 @@ pub struct Machine<'a> {
     pub globals: BTreeMap<Name, Value<'a>>,
     pub notes: BTreeSet<String>,
     /// The constants that were already asked for, by where they are written.
-    pub(super) constants: HashMap<*const Expr, Shared<Value<'a>>>,
+    pub(super) constants: HashMap<(*const Expr, Option<Rc<Ty>>), Shared<Value<'a>>>,
+    /// What the types of the `let`s are, by how they are used after.
+    pub(super) later: HashMap<*const Pat, Found>,
     pub(super) steps: usize,
     pub(super) depth: usize,
 }
@@ -52,6 +56,7 @@ impl<'a> Machine<'a> {
             globals: BTreeMap::new(),
             notes: BTreeSet::new(),
             constants: HashMap::new(),
+            later: HashMap::new(),
             steps: 0,
             depth: 0,
         }
@@ -93,7 +98,7 @@ impl<'a> Machine<'a> {
             Expr::Reference(it) if it.mutability.is_some() => self.place(&it.expr, at)?,
             Expr::Reference(it) => self.eval_as(&it.expr, at, want)?,
             Expr::Lit(it) => literal(&it.lit, want),
-            Expr::Path(it) => self.path(it, at)?,
+            Expr::Path(it) => self.path(it, at, want)?,
             Expr::Field(it) => {
                 let value = self.eval(&it.base, at)?;
                 self.field(&value, &member(&it.member))?
@@ -121,7 +126,7 @@ impl<'a> Machine<'a> {
             Expr::If(it) => {
                 let inside = at.inside();
                 // What is not known is not there: it is what a component looks like at rest.
-                if self.condition(&it.cond, &inside)? == Some(true) {
+                if self.condition(&it.cond, &inside, Some((&it.then_branch, want)))? == Some(true) {
                     self.block(&it.then_branch, &inside, want)?
                 } else {
                     match &it.else_branch {
@@ -131,7 +136,7 @@ impl<'a> Machine<'a> {
                 }
             }
             Expr::Match(it) => self.arms(it, at, want)?,
-            Expr::Let(_) => Value::known(self.condition(expression, at)?),
+            Expr::Let(_) => Value::known(self.condition(expression, at, None)?),
             Expr::Unary(it) => self.unary(it, at, want)?,
             Expr::Binary(it) => self.binary(it, at, want)?,
             Expr::Cast(it) => {
@@ -185,7 +190,8 @@ impl<'a> Machine<'a> {
                 self.at_index(&list, &index, false)?
             }
             Expr::Assign(it) => {
-                let value = self.value(&it.right, at, &ANY)?;
+                let want = self.known(&it.left, at);
+                let value = self.value(&it.right, at, &want)?;
                 self.assign(&it.left, value, at)?;
                 Value::Unit
             }
@@ -231,7 +237,7 @@ impl<'a> Machine<'a> {
             Expr::While(it) => {
                 loop {
                     let inside = at.inside();
-                    if self.condition(&it.cond, &inside)? != Some(true)
+                    if self.condition(&it.cond, &inside, Some((&it.body, &ANY)))? != Some(true)
                         || self.turn(&it.body, &inside, &it.label)?.is_some()
                     {
                         break;
@@ -292,20 +298,11 @@ impl<'a> Machine<'a> {
         if let Some(function) = self.own_function(&value, name) {
             return self.function(&function, vec![value], want);
         }
-        Ok(match (it.op, value) {
-            (UnOp::Not(_), Value::Integer(value, whole)) => {
-                Value::Integer(whole.wrap(!value), whole)
-            }
-            (UnOp::Not(_), value) => Value::known(value.truth().map(|it| !it)),
-            (UnOp::Neg(_), Value::Integer(value, whole)) => Value::Integer(-value, whole),
-            (UnOp::Neg(_), Value::Number(value, float)) => Value::Number(-value, float),
-            (UnOp::Neg(_), Value::Length(value)) => Value::Length(each_length(value, |it| -it)),
-            _ => Value::Unknown,
-        })
+        Ok(negated(name, value))
     }
 
     /// `as`.
-    fn cast(&self, value: Value<'a>, to: &Ty) -> Value<'a> {
+    fn cast(&mut self, value: Value<'a>, to: &Ty) -> Value<'a> {
         let name = to.foreign().unwrap_or_default();
         let number = match &value {
             Value::Char(value) => Some(i128::from(u32::from(*value))),
@@ -332,21 +329,18 @@ impl<'a> Machine<'a> {
     }
 
     /// The number of a variant: the one that is written, or the one after the last.
-    fn number_of(&self, it: &super::value::Variant<'a>) -> Option<i128> {
+    pub fn number_of(&mut self, it: &super::value::Variant<'a>) -> Option<i128> {
         let item = self.index.source.enumeration(&it.ty.name)?;
-        let mut number = -1;
-        for variant in item.variants.iter().take(it.index + 1) {
-            number = match &variant.discriminant {
-                Some((_, Expr::Lit(it))) => literal(&it.lit, &ANY).whole()?,
-                Some((_, Expr::Unary(it))) => match &*it.expr {
-                    Expr::Lit(it) => -literal(&it.lit, &ANY).whole()?,
-                    _ => return None,
-                },
-                Some(_) => return None,
-                None => number + 1,
-            };
-        }
-        Some(number)
+        let (_, home) = it.ty.name.split_last()?;
+        let (home, _) = self.index.source.modules.get_key_value(home)?;
+        // Only the ones after the last that is written count from it.
+        let before = item.variants.iter().take(it.index + 1).enumerate();
+        let mut written = before.filter_map(|(at, it)| Some((at, &it.discriminant.as_ref()?.1)));
+        let Some((at, written)) = written.next_back() else {
+            return it.index.try_into().ok();
+        };
+        let number = self.eval(written, &At::new(home, None)).ok()?.whole()?;
+        Some(number + (it.index - at) as i128)
     }
 
     /// A `&mut` to what is written there.
@@ -355,7 +349,7 @@ impl<'a> Machine<'a> {
         Ok(match bare(to) {
             Expr::Path(it) => {
                 let name = it.path.get_ident().map(ToString::to_string);
-                let value = self.path(it, at)?;
+                let value = self.path(it, at, &ANY)?;
                 match name.and_then(|name| at.slot(&name)) {
                     Some(slot) if has_place(&value) => place(Place::Slot(slot)),
                     _ => value,
@@ -515,7 +509,7 @@ impl<'a> Machine<'a> {
     pub fn block(&mut self, block: &'a syn::Block, at: &At<'a>, want: &Ty) -> Result<'a> {
         let at = at.inside();
         let mut last = Value::Unit;
-        for statement in &block.stmts {
+        for (index, statement) in block.stmts.iter().enumerate() {
             last = Value::Unit;
             match statement {
                 Stmt::Local(local) => {
@@ -527,14 +521,26 @@ impl<'a> Machine<'a> {
                         self.declare(&local.pat, &at);
                         continue;
                     };
+                    let said = match ty.is_any() {
+                        true => self.known(&init.expr, &at),
+                        false => ty.clone(),
+                    };
+                    let ty = match self.is_whole(&said) {
+                        true => ty,
+                        false => said.clone().with(self.later(
+                            &local.pat,
+                            Rest::Statements(&block.stmts[index + 1..]),
+                            &at,
+                            want,
+                        )),
+                    };
                     let mut value = self.typed_value(&init.expr, &at, &ty)?;
                     if native::has_ref(&local.pat) && !matches!(value, Value::Place(_)) {
                         value = self.place(&init.expr, &at)?;
                     }
                     let fits = self.fits(&local.pat, &value, &at)?;
                     if let Pat::Ident(it) = &local.pat {
-                        let ty = self.known(&init.expr, &at);
-                        at.say(&it.ident.to_string(), &ty);
+                        at.say(&it.ident.to_string(), &said.with(ty));
                     }
                     if let Some((_, other)) = &init.diverge
                         && fits != Some(true)
@@ -565,22 +571,35 @@ impl<'a> Machine<'a> {
     }
 
     /// Nothing when it can't be known.
-    pub fn condition(&mut self, expression: &'a Expr, at: &At<'a>) -> Result<'a, Option<bool>> {
+    pub fn condition(
+        &mut self,
+        expression: &'a Expr,
+        at: &At<'a>,
+        then: Option<(&'a syn::Block, &Ty)>,
+    ) -> Result<'a, Option<bool>> {
         match expression {
-            Expr::Paren(it) => self.condition(&it.expr, at),
+            Expr::Paren(it) => self.condition(&it.expr, at, then),
             Expr::Let(it) => {
-                let mut value = self.eval(&it.expr, at)?;
+                let mut ty = self.known(&it.expr, at);
+                if let Some((block, want)) = then
+                    && !self.is_whole(&ty)
+                {
+                    let known = ty;
+                    ty = self.later(&it.pat, Rest::Statements(&block.stmts), at, want);
+                    ty = known.with(ty);
+                }
+                let mut value = self.eval_as(&it.expr, at, &ty)?;
                 if native::has_ref(&it.pat) && is_place(&it.expr) {
                     value = self.place(&it.expr, at)?;
                 }
                 self.fits(&it.pat, &value, at)
             }
             Expr::Binary(it) if matches!(it.op, BinOp::And(_)) => {
-                match self.condition(&it.left, at)? {
-                    Some(true) => self.condition(&it.right, at),
+                match self.condition(&it.left, at, then)? {
+                    Some(true) => self.condition(&it.right, at, then),
                     Some(false) => Ok(Some(false)),
                     None => {
-                        let right = self.condition(&it.right, at)?;
+                        let right = self.condition(&it.right, at, then)?;
                         Ok(right.filter(|right| !right))
                     }
                 }
@@ -590,7 +609,14 @@ impl<'a> Machine<'a> {
     }
 
     fn arms(&mut self, it: &'a syn::ExprMatch, at: &At<'a>, want: &Ty) -> Result<'a> {
-        let mut value = self.eval(&it.expr, at)?;
+        let mut ty = self.known(&it.expr, at);
+        if !self.is_whole(&ty) {
+            for arm in &it.arms {
+                let found = self.later(&arm.pat, Rest::Expression(&arm.body), at, want);
+                ty = ty.with(found);
+            }
+        }
+        let mut value = self.eval_as(&it.expr, at, &ty)?;
         if is_place(&it.expr) && it.arms.iter().any(|arm| native::has_ref(&arm.pat)) {
             value = self.place(&it.expr, at)?;
         }
@@ -600,7 +626,7 @@ impl<'a> Machine<'a> {
                 continue;
             }
             if let Some((_, guard)) = &arm.guard
-                && self.condition(guard, &inside)? != Some(true)
+                && self.condition(guard, &inside, None)? != Some(true)
             {
                 continue;
             }
@@ -734,7 +760,7 @@ impl<'a> Machine<'a> {
         } else {
             want
         };
-        let left = self.value(&it.left, at, want)?.read();
+        let mut left = self.value(&it.left, at, want)?.read();
         if name.is_empty() {
             match (it.op, left.truth()) {
                 (BinOp::And(_), Some(false)) => return Ok(Value::Bool(false)),
@@ -782,6 +808,11 @@ impl<'a> Machine<'a> {
             _ => {}
         }
         if assigns {
+            // What `or_default` left there, that is known now.
+            if let Value::Default = left {
+                left = self.default_of(&type_of(&right))?;
+                self.assign(&it.left, left.clone(), at)?;
+            }
             let by_itself = format!("{name}_assign");
             if let Some(function) = self.own_function(&left, &by_itself) {
                 let mut place = self.place(&it.left, at)?;
@@ -917,7 +948,7 @@ fn name_of(label: &Option<syn::Lifetime>) -> Option<String> {
     label.as_ref().map(|it| it.ident.to_string())
 }
 
-fn is_loose(value: &Value) -> bool {
+pub fn is_loose(value: &Value) -> bool {
     matches!(
         value,
         Value::Integer(_, Whole::Any) | Value::Number(_, Float::Any) | Value::Default
@@ -1017,5 +1048,17 @@ pub fn bare(mut expression: &Expr) -> &Expr {
             Expr::Reference(it) => &it.expr,
             _ => return expression,
         };
+    }
+}
+
+/// `!` and `-`, by the name of their method.
+pub fn negated<'a>(name: &str, value: Value<'a>) -> Value<'a> {
+    match (name, value) {
+        ("not", Value::Integer(value, whole)) => Value::Integer(whole.wrap(!value), whole),
+        ("not", value) => Value::known(value.truth().map(|it| !it)),
+        ("neg", Value::Integer(value, whole)) => Value::Integer(-value, whole),
+        ("neg", Value::Number(value, float)) => Value::Number(-value, float),
+        ("neg", Value::Length(value)) => Value::Length(each_length(value, |it| -it)),
+        _ => Value::Unknown,
     }
 }
