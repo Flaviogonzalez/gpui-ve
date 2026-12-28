@@ -197,14 +197,24 @@ impl<'a> Plain<'a> {
                 let path = path.collect::<Vec<_>>().join("::");
                 Some(parse_quote! { #path })
             }
-            "vec" | "smallvec" => syn::parse2(quote::quote! { vec([#tokens]) }).ok(),
+            "vec" | "smallvec" => syn::parse2(quote::quote! { ::vec([#tokens]) }).ok(),
             "matches" => matches.parse2(tokens).ok(),
             "addr_of" => syn::parse2(quote::quote! { &raw const #tokens }).ok(),
             "addr_of_mut" => syn::parse2(quote::quote! { &raw mut #tokens }).ok(),
             "offset_of" => offset_of.parse2(tokens).ok(),
-            "format" | "format_args" => {
+            "format" => {
                 let arguments = arguments(tokens)?;
-                Some(parse_quote! { format(#arguments) })
+                Some(parse_quote! { ::format(#arguments) })
+            }
+            "format_args" => {
+                let arguments = arguments(tokens)?;
+                Some(match literal(&arguments).filter(|it| is_plain(it)) {
+                    Some(text) => {
+                        let text = unescaped(&text);
+                        parse_quote! { ::literal_arguments(#text) }
+                    }
+                    None => parse_quote! { ::arguments(::format(#arguments)) },
+                })
             }
             "write" | "writeln" => {
                 let mut all = arguments(tokens)?.into_iter();
@@ -220,14 +230,14 @@ impl<'a> Plain<'a> {
                         None => text.push(parse_quote! { #line }),
                     }
                 }
-                Some(parse_quote! { write(&mut #to, format(#text)) })
+                Some(parse_quote! { ::write(&mut #to, ::format(#text)) })
             }
             "print" | "println" | "eprint" | "eprintln" => {
                 // What it writes can still do something.
                 let arguments = arguments(tokens)?;
                 Some(match arguments.is_empty() {
                     true => parse_quote! { () },
-                    false => parse_quote! { print(format(#arguments)) },
+                    false => parse_quote! { ::print(::format(#arguments)) },
                 })
             }
             "dbg" => {
@@ -237,7 +247,7 @@ impl<'a> Plain<'a> {
                     _ => parse_quote! { (#arguments) },
                 })
             }
-            "pin" => Some(parse_quote! { pin(#tokens) }),
+            "pin" => Some(parse_quote! { ::pin(#tokens) }),
             "ready" => Some(parse_quote! {
                 match #tokens {
                     ::std::task::Poll::Ready(it) => it,
@@ -313,16 +323,48 @@ fn arguments(tokens: TokenStream) -> Option<Punctuated<Expr, Token![,]>> {
     arguments.parse2(tokens).ok()
 }
 
+/// A text with the values that are literal in it, as the compiler writes them.
+fn literal(all: &Punctuated<Expr, Token![,]>) -> Option<String> {
+    let text = match all.first()? {
+        Expr::Lit(it) => match &it.lit {
+            syn::Lit::Str(it) => it.value(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut values = all.iter().skip(1);
+    let mut parts = text.split("{}");
+    let mut whole = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let Some(Expr::Lit(value)) = values.next() else {
+            return Some(text);
+        };
+        whole += &match &value.lit {
+            syn::Lit::Str(it) => it.value(),
+            syn::Lit::Int(it) if it.suffix().is_empty() => it.base10_digits().to_owned(),
+            _ => return Some(text),
+        };
+        whole += part;
+    }
+    Some(match values.next() {
+        Some(_) => text,
+        None => whole,
+    })
+}
+
+/// Whether there is nothing to write in it.
+fn is_plain(text: &str) -> bool {
+    let text = text.replace("{{", "").replace("}}", "");
+    !text.contains(['{', '}'])
+}
+
+fn unescaped(text: &str) -> String {
+    text.replace("{{", "{").replace("}}", "}")
+}
+
 /// What a panic says. It is a `&str` when there is nothing to write in it.
 fn said(tokens: TokenStream, start: &str) -> Option<Expr> {
     let all = arguments(tokens.clone())?;
-    let text = match all.first() {
-        Some(Expr::Lit(it)) => match &it.lit {
-            syn::Lit::Str(it) => Some(it.value()),
-            _ => None,
-        },
-        _ => None,
-    };
     if all.is_empty() {
         let text = if start.is_empty() {
             "explicit panic"
@@ -331,35 +373,11 @@ fn said(tokens: TokenStream, start: &str) -> Option<Expr> {
         };
         return Some(parse_quote! { #text });
     }
-    // The compiler writes there the values that are literal.
-    let text = text.map(|text| {
-        let mut values = all.iter().skip(1);
-        let mut parts = text.split("{}");
-        let mut whole = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            let value = match values.next() {
-                Some(Expr::Lit(it)) => match &it.lit {
-                    syn::Lit::Str(it) => it.value(),
-                    syn::Lit::Int(it) if it.suffix().is_empty() => it.base10_digits().to_owned(),
-                    _ => return text,
-                },
-                _ => return text,
-            };
-            whole += &value;
-            whole += part;
-        }
-        match values.next() {
-            Some(_) => text,
-            None => whole,
-        }
-    });
-    let is_plain = text.as_ref().is_some_and(|text| {
-        let text = text.replace("{{", "").replace("}}", "");
-        !text.contains(['{', '}'])
-    });
+    let text = literal(&all);
+    let is_plain = text.as_deref().is_some_and(is_plain);
     if start.is_empty() {
         if is_plain {
-            let text = text?.replace("{{", "{").replace("}}", "}");
+            let text = unescaped(&text?);
             return Some(parse_quote! { #text });
         }
         return Some(parse_quote! { format!(#tokens) });

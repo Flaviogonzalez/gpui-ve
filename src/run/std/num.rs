@@ -11,21 +11,98 @@ pub struct Wrapping<T>(pub T);
 pub struct Saturating<T>(pub T);
 
 macro_rules! all_of {
-    ($($trait:ident $name:ident $method:ident $start:literal,)+) => {
+    ($($type:ident $trait:ident $name:ident $method:ident $start:literal,)+) => {
         $(
-            impl<T> $trait for Wrapping<T> {
-                fn $name<I: Iterator>(all: I) -> Wrapping<T> {
-                    let start: Wrapping<T> = Wrapping($start as T);
-                    all.fold(start, |whole, it| Wrapping(whole.0.$method(it.0)))
+            impl<T> $trait for $type<T> {
+                fn $name<I: Iterator>(all: I) -> $type<T> {
+                    let start: $type<T> = $type($start as T);
+                    all.fold(start, |whole, it| $type(whole.0.$method(it.0)))
                 }
             }
         )+
     };
 }
 
+/// The methods of a number, that give another one, and those that say something of it.
+macro_rules! of_a_number {
+    ($type:ident: $($same:ident)+; $($says:ident -> $gives:ty,)+) => {
+        impl<T> $type<T> {
+            $(
+                pub fn $same(self) -> $type<T> {
+                    $type(self.0.$same())
+                }
+            )+
+
+            $(
+                pub fn $says(self) -> $gives {
+                    self.0.$says()
+                }
+            )+
+
+            pub fn rotate_left(self, by: u32) -> $type<T> {
+                $type(self.0.rotate_left(by))
+            }
+
+            pub fn rotate_right(self, by: u32) -> $type<T> {
+                $type(self.0.rotate_right(by))
+            }
+
+            pub fn is_power_of_two(self) -> bool {
+                self.0.is_power_of_two()
+            }
+        }
+    };
+    ($($type:ident)+) => {
+        $(
+            of_a_number! {
+                $type:
+                signum swap_bytes reverse_bits to_be to_le;
+                count_ones -> u32,
+                count_zeros -> u32,
+                leading_zeros -> u32,
+                trailing_zeros -> u32,
+                is_positive -> bool,
+                is_negative -> bool,
+            }
+        )+
+    };
+}
+
+of_a_number! { Wrapping Saturating }
+
+impl<T> Wrapping<T> {
+    pub const MIN: Self = Self(T::MIN);
+    pub const MAX: Self = Self(T::MAX);
+    pub const BITS: u32 = T::BITS;
+
+    pub fn abs(self) -> Self {
+        Self(self.0.wrapping_abs())
+    }
+
+    pub fn pow(self, by: u32) -> Self {
+        Self(self.0.wrapping_pow(by))
+    }
+}
+
+impl<T> Saturating<T> {
+    pub const MIN: Self = Self(T::MIN);
+    pub const MAX: Self = Self(T::MAX);
+    pub const BITS: u32 = T::BITS;
+
+    pub fn abs(self) -> Self {
+        Self(self.0.saturating_abs())
+    }
+
+    pub fn pow(self, by: u32) -> Self {
+        Self(self.0.saturating_pow(by))
+    }
+}
+
 all_of! {
-    Sum sum wrapping_add 0,
-    Product product wrapping_mul 1,
+    Wrapping Sum sum wrapping_add 0,
+    Wrapping Product product wrapping_mul 1,
+    Saturating Sum sum saturating_add 0,
+    Saturating Product product saturating_mul 1,
 }
 
 macro_rules! operators {
@@ -155,3 +232,32 @@ impl<T> ShrAssign<usize> for Wrapping<T> {
         self.0 = self.0.wrapping_shr(by as u32);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpCategory {
+    Nan,
+    Infinite,
+    Zero,
+    Subnormal,
+    Normal,
+}
+
+macro_rules! floats {
+    ($($float:ident)+) => {
+        $(
+            impl $float {
+                pub fn classify(self) -> FpCategory {
+                    match self {
+                        _ if self.is_nan() => FpCategory::Nan,
+                        _ if self.is_infinite() => FpCategory::Infinite,
+                        _ if self == 0. => FpCategory::Zero,
+                        _ if self.is_subnormal() => FpCategory::Subnormal,
+                        _ => FpCategory::Normal,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+floats! { f32 f64 }

@@ -483,6 +483,9 @@ impl<'a> Machine<'a> {
             Value::Char(value) => Some(i128::from(u32::from(*value))),
             Value::Bool(value) => Some((*value).into()),
             Value::Pointer(at, _) => Some(*at),
+            Value::Variant(it) if it.ty.is("Ordering") => {
+                native::order_of(&value).map(|order| order as i128)
+            }
             Value::Variant(it) => self.number_of(it),
             _ => value.whole(),
         };
@@ -684,6 +687,13 @@ impl<'a> Machine<'a> {
                     },
                 }
             }
+            Value::Range(_) if matches!(name, "start" | "end" | "last") => {
+                let index = usize::from(name != "start");
+                match base.place_of(index) {
+                    Some(place) => place,
+                    None => value.part(index).unwrap_or(Value::Unknown),
+                }
+            }
             _ => self.field(base, name)?,
         })
     }
@@ -732,10 +742,15 @@ impl<'a> Machine<'a> {
                 Some(index) => list.get(index).unwrap_or(Value::Unknown),
                 None => Value::Unknown,
             },
-            (Value::Text(text), Value::Range(range)) => {
+            (Value::Text(text), index) if let Some(range) = native::range_of(&index) => {
                 let bounds = native::bounds(&range, text.len());
                 let part = bounds.and_then(|(start, end)| text.get(start..end));
-                part.map_or(Value::Unknown, Value::text)
+                match (part, bounds, list) {
+                    (Some(_), Some((start, end)), Value::Place(whole)) if is_place => {
+                        Value::Place(Rc::new(Place::Text(whole.clone(), start, end)))
+                    }
+                    (part, ..) => part.map_or(Value::Unknown, Value::str),
+                }
             }
             (Value::Struct(_), _) => match self.derefs(&there, "deref_mut")? {
                 Some(inside) => self.at_index(&inside, index, is_place)?,
@@ -1012,7 +1027,7 @@ impl<'a> Machine<'a> {
             Value::Tuple(values) => index().and_then(|index| values.get(index).cloned()),
             Value::Range(range) => match name {
                 "start" => range.start.clone(),
-                "end" => range.end.clone(),
+                "end" | "last" => range.end.clone(),
                 _ => None,
             },
             Value::Color(color) => match name {
@@ -1192,7 +1207,17 @@ impl<'a> Machine<'a> {
                     None if left.number().is_some() && right.number().is_some() => {
                         Value::Bool(false)
                     }
-                    None => Value::Unknown,
+                    None => match self.own_function(&left.open(), "partial_cmp") {
+                        // Its own code can say that they can't be compared.
+                        Some(function) => {
+                            let given = vec![left.open(), right.open()];
+                            match self.function(&function, given, &ANY)?.read() {
+                                Value::Option(None) => Value::Bool(false),
+                                _ => Value::Unknown,
+                            }
+                        }
+                        None => Value::Unknown,
+                    },
                 });
             }
             _ => {}
@@ -1257,35 +1282,14 @@ impl<'a> Machine<'a> {
             ));
         }
         let (left, right) = (left.open(), right.open());
-        if let (Value::Integer(..), Value::Integer(0, _)) = (&left, &right) {
-            match name {
-                "div" => return self.panics(Value::str("attempt to divide by zero")),
-                "rem" => {
-                    let text = "attempt to calculate the remainder with a divisor of zero";
-                    return self.panics(Value::str(text));
-                }
-                _ => {}
-            }
-        }
-        let given = native::arithmetic(name, &left, &right);
-        // Only when what they are is known: a `1` alone could be of any.
-        if let (Value::Unknown, Value::Integer(_, one), Value::Integer(_, other)) =
-            (&given, &left, &right)
-            && one.with(*other) != Whole::Any
-        {
-            let what = match name {
-                "add" => "add",
-                "sub" => "subtract",
-                "mul" => "multiply",
-                "div" => "divide",
-                "shl" => "shift left",
-                "shr" => "shift right",
-                _ => return Ok(given),
+        if let (Value::Integer(it, whole), Value::Integer(..)) = (&left, &right) {
+            return match native::whole_result(name, *it, &right, *whole) {
+                Some(Ok(given)) => Ok(given),
+                Some(Err(text)) => self.panics(Value::str(text)),
+                None => Ok(Value::Unknown),
             };
-            let text = format!("attempt to {what} with overflow");
-            return self.panics(Value::str(text));
         }
-        Ok(given)
+        Ok(native::arithmetic(name, &left, &right))
     }
 }
 
@@ -1534,7 +1538,9 @@ pub fn negated<'a>(name: &str, value: Value<'a>) -> Value<'a> {
     match (name, value) {
         ("not", Value::Integer(value, whole)) => Value::Integer(whole.wrap(!value), whole),
         ("not", value) => Value::known(value.truth().map(|it| !it)),
-        ("neg", Value::Integer(value, whole)) => Value::Integer(-value, whole),
+        ("neg", Value::Integer(value, whole)) => value
+            .checked_neg()
+            .map_or(Value::Unknown, |it| Value::Integer(it, whole)),
         ("neg", Value::Number(value, float)) => Value::Number(-value, float),
         ("neg", Value::Length(value)) => Value::Length(each_length(value, |it| -it)),
         _ => Value::Unknown,

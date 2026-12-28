@@ -9,7 +9,7 @@ use crate::run::{
     value::{Kind, List, Map, Place, Value, Values, item},
 };
 
-use super::{ENDLESS, Shared, bounds, made, order_of, whole};
+use super::{ENDLESS, Shared, bounds, made, order_of, range_of, text::reserved, whole};
 
 /// A part of a list, that changes with it when `is_place`.
 fn part<'a>(list: &Rc<List<'a>>, start: usize, end: usize, is_place: bool) -> Value<'a> {
@@ -45,61 +45,23 @@ impl<'a> Machine<'a> {
         values: &[Value<'a>],
         mut order: impl FnMut(&mut Self, &Value<'a>) -> Result<'a, Option<Ordering>>,
     ) -> Result<'a, std::result::Result<usize, usize>> {
-        let (mut start, mut end) = (0, values.len());
-        while start < end {
-            let middle = (start + end) / 2;
-            match order(self, &values[middle])? {
-                Some(Ordering::Less) => start = middle + 1,
-                Some(Ordering::Equal) => return Ok(Ok(middle)),
-                _ => end = middle,
-            }
+        // The same steps as Rust, so it finds the same one of those that are equal.
+        let (mut base, mut size) = (0, values.len());
+        if size == 0 {
+            return Ok(Err(0));
         }
-        Ok(Err(start))
-    }
-
-    fn heap_method(
-        &mut self,
-        list: &Rc<List<'a>>,
-        name: &str,
-        given: &[Value<'a>],
-    ) -> Result<'a, Option<Value<'a>>> {
-        // The one of a `peek_mut` could have changed.
-        if let [.., before, last] = &list.all()[..]
-            && self.compare(before, last)? == Some(Ordering::Greater)
-        {
-            let last = list.change(Vec::pop).unwrap_or(Value::Unknown);
-            self.heap_method(list, "push", &[last])?;
+        while size > 1 {
+            let middle = base + size / 2;
+            if order(self, &values[middle])? != Some(Ordering::Greater) {
+                base = middle;
+            }
+            size -= size / 2;
         }
-        Ok(Some(match (name, given) {
-            ("peek_mut", []) => {
-                Value::option(list.len().checked_sub(1).map(|index| item(list, index)))
-            }
-            ("append", [other]) => {
-                if let Value::List(other) = other.read() {
-                    for value in other.change(std::mem::take) {
-                        self.heap_method(list, "push", &[value])?;
-                    }
-                }
-                Value::Unit
-            }
-            ("push", [value]) => {
-                let found = self.search(&list.all(), |machine, it| machine.compare(it, value))?;
-                let index = found.unwrap_or_else(|index| index);
-                list.change(|all| all.insert(index, value.clone()));
-                Value::Unit
-            }
-            ("pop", []) => Value::option(list.change(Vec::pop)),
-            ("peek", []) => Value::option(list.all().pop()),
-            ("into_sorted_vec", []) => Value::list(list.all()),
-            ("into_vec", []) => Value::list(list.all().into_iter().rev()),
-            ("extend", [more]) => {
-                for value in self.values(more)?.unwrap_or_default() {
-                    self.heap_method(list, "push", &[value])?;
-                }
-                Value::Unit
-            }
-            _ => return Ok(None),
-        }))
+        Ok(match order(self, &values[base])? {
+            Some(Ordering::Equal) => Ok(base),
+            Some(Ordering::Less) => Err(base + 1),
+            _ => Err(base),
+        })
     }
 
     fn set_method(
@@ -271,7 +233,16 @@ impl<'a> Machine<'a> {
             }
             ("len", []) => Value::size(size),
             ("capacity", []) => Value::size(size),
-            ("reserve" | "shrink_to_fit" | "reserve_exact", _) => Value::Unit,
+            ("reserve" | "shrink_to" | "shrink_to_fit" | "reserve_exact", _) => Value::Unit,
+            ("try_reserve" | "try_reserve_exact", [more]) => reserved(size, more),
+            ("extend_from_within", [range]) => {
+                let (start, end) = self.bounds_of(range, size)?;
+                for value in &list.all()[start..end] {
+                    let value = self.cloned(value);
+                    list.change(|all| all.push(value));
+                }
+                Value::Unit
+            }
             ("is_empty", []) => Value::Bool(size == 0),
             ("push" | "push_back", [value]) => {
                 let value = like(value);
@@ -391,25 +362,31 @@ impl<'a> Machine<'a> {
                 Value::Unit
             }
             ("dedup" | "dedup_by_key" | "dedup_by", _) => {
-                let mut kept: Values<'a> = Vec::new();
-                for value in list.all() {
-                    let same = match (kept.last().cloned(), given.first()) {
-                        (None, _) => Some(false),
-                        (Some(last), None) => self.equals(&last, &value)?,
-                        (Some(last), Some(by)) if name == "dedup_by" => {
-                            self.call(by, vec![value.clone(), last], &ANY)?.truth()
+                // The function can change them while it looks.
+                let all = List::new(Kind::Vec, list.all());
+                let mut kept: Vec<usize> = Vec::new();
+                for index in 0..size {
+                    let Some(last) = kept.last().map(|last| item(&all, *last)) else {
+                        kept.push(index);
+                        continue;
+                    };
+                    let value = item(&all, index);
+                    let same = match given.first() {
+                        None => self.equals(&last.read(), &value.read())?,
+                        Some(by) if name == "dedup_by" => {
+                            self.call(by, vec![value, last], &ANY)?.truth()
                         }
-                        (Some(last), Some(by)) => {
+                        Some(by) => {
+                            let key = self.call(by, vec![value], &ANY)?;
                             let last = self.call(by, vec![last], &ANY)?;
-                            let key = self.call(by, vec![value.clone()], &ANY)?;
                             self.equals(&last, &key)?
                         }
                     };
                     if same != Some(true) {
-                        kept.push(value);
+                        kept.push(index);
                     }
                 }
-                list.put_all(kept);
+                list.put_all(kept.iter().filter_map(|index| all.get(*index)).collect());
                 Value::Unit
             }
             ("drain" | "splice", [range, more @ ..]) => {
@@ -503,43 +480,26 @@ impl<'a> Machine<'a> {
                 let (all, count) = (list.all(), count.unwrap_or(1).max(1));
                 Value::items(all.windows(count).map(|it| Value::list(it.to_vec())))
             }
-            ("chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut" | "rchunks", [_]) => {
+            ("chunks" | "chunks_mut" | "rchunks" | "rchunks_mut", [_]) => {
                 let count = count.unwrap_or(1).max(1);
-                let mut ends: Vec<_> = match name {
-                    "rchunks" => {
-                        let ends = (0..size.div_ceil(count)).map(|it| size - it * count);
-                        ends.map(|end| (end.saturating_sub(count), end)).collect()
-                    }
-                    _ => {
-                        let starts = (0..size).step_by(count);
-                        starts
-                            .map(|start| (start, (start + count).min(size)))
-                            .collect()
-                    }
-                };
-                if name.contains("exact") {
-                    ends.retain(|(start, end)| end - start == count);
-                }
-                let ends = ends.into_iter();
-                Value::items(ends.map(|(start, end)| part(list, start, end, changes)))
+                let ends = (0..size.div_ceil(count)).map(|it| it * count);
+                Value::items(ends.map(|it| match name.starts_with('r') {
+                    true => part(list, (size - it).saturating_sub(count), size - it, changes),
+                    false => part(list, it, (it + count).min(size), changes),
+                }))
             }
-            ("chunk_by", [by]) => {
-                let (mut all, mut last): (Vec<Values<'a>>, Option<Value<'a>>) = (Vec::new(), None);
-                for value in list.all() {
-                    let goes_on = match &last {
-                        Some(last) => {
-                            let both = vec![last.clone(), value.clone()];
-                            self.call(by, both, &ANY)?.truth() == Some(true)
-                        }
-                        None => false,
-                    };
-                    match all.last_mut().filter(|_| goes_on) {
-                        Some(group) => group.push(value.clone()),
-                        None => all.push(vec![value.clone()]),
+            ("chunk_by" | "chunk_by_mut", [by]) => {
+                let (all, mut start, mut parts) = (list.all(), 0, Vec::new());
+                for (index, pair) in all.windows(2).enumerate() {
+                    if self.call(by, pair.to_vec(), &ANY)?.truth() != Some(true) {
+                        parts.push(part(list, start, index + 1, changes));
+                        start = index + 1;
                     }
-                    last = Some(value);
                 }
-                Value::items(all.into_iter().map(Value::list))
+                if size > 0 {
+                    parts.push(part(list, start, size, changes));
+                }
+                Value::items(parts)
             }
             ("split_at" | "split_at_mut", [_]) => {
                 let index = count.filter(|it| *it <= size).ok_or_else(out)?;
@@ -571,19 +531,49 @@ impl<'a> Machine<'a> {
                     }),
                 )
             }
-            ("split" | "splitn" | "split_inclusive", [.., by]) => {
-                let mut parts = vec![Vec::new()];
-                for value in list.all() {
-                    let is_end = self.call(by, vec![value.clone()], &ANY)?.truth() == Some(true);
-                    let last = parts.last_mut().expect("there is one from the start");
-                    if !is_end || name == "split_inclusive" {
-                        last.push(value);
-                    }
-                    if is_end {
-                        parts.push(Vec::new());
+            (
+                "split"
+                | "split_mut"
+                | "rsplit"
+                | "rsplit_mut"
+                | "splitn"
+                | "splitn_mut"
+                | "rsplitn"
+                | "rsplitn_mut"
+                | "split_inclusive"
+                | "split_inclusive_mut",
+                [.., by],
+            ) => {
+                let mut ends = Vec::new();
+                for (index, value) in list.all().into_iter().enumerate() {
+                    if self.call(by, vec![value], &ANY)?.truth() == Some(true) {
+                        ends.push(index);
                     }
                 }
-                Value::items(parts.into_iter().map(Value::list))
+                let (is_whole, is_back) = (name.contains("inclusive"), name.starts_with('r'));
+                if name.contains("splitn") {
+                    let Some(most) = count.unwrap_or(0).checked_sub(1) else {
+                        return Ok(Some(Value::items([])));
+                    };
+                    let less = ends.len().saturating_sub(most);
+                    match is_back {
+                        true => drop(ends.drain(..less)),
+                        false => ends.truncate(most),
+                    }
+                }
+                let (mut start, mut parts) = (0, Vec::new());
+                for end in ends {
+                    parts.push((start, end + usize::from(is_whole)));
+                    start = end + 1;
+                }
+                if !is_whole || start < size {
+                    parts.push((start, size));
+                }
+                if is_back {
+                    parts.reverse();
+                }
+                let parts = parts.into_iter();
+                Value::items(parts.map(|(start, end)| part(list, start, end, changes)))
             }
             ("starts_with" | "ends_with", [other]) => {
                 let (all, other) = (list.all(), self.values(other)?.unwrap_or_default());
@@ -661,17 +651,22 @@ impl<'a> Machine<'a> {
                 Value::items(chunks)
             }
             ("each_ref", []) => Value::List(list.clone()),
-            ("escape_ascii" | "to_ascii_uppercase" | "to_ascii_lowercase", []) => {
+            ("each_mut", []) => part(list, 0, size, true),
+            ("make_ascii_uppercase" | "make_ascii_lowercase", []) => {
+                let name = name.replace("make", "to");
+                let changed = self.list_method(list, &name, &[], false, &ANY, &ANY)?;
+                if let Some(Value::List(changed)) = changed {
+                    list.put_all(changed.all());
+                }
+                Value::Unit
+            }
+            ("to_ascii_uppercase" | "to_ascii_lowercase", []) => {
                 let Some(mut all) = super::bytes(&list.all()) else {
                     return Ok(None);
                 };
                 match name {
                     "to_ascii_uppercase" => all.make_ascii_uppercase(),
-                    "to_ascii_lowercase" => all.make_ascii_lowercase(),
-                    _ => {
-                        let text = all.escape_ascii().to_string();
-                        return Ok(Some(Value::items(text.chars().map(Value::Char))));
-                    }
+                    _ => all.make_ascii_lowercase(),
                 }
                 Value::list(
                     all.into_iter()
@@ -690,10 +685,20 @@ impl<'a> Machine<'a> {
     }
 
     fn bounds_of(&mut self, range: &Value<'a>, size: usize) -> Result<'a, (usize, usize)> {
-        match range.open() {
-            Value::Range(range) => bounds(&range, size).ok_or_else(|| out_of_range(&range, size)),
-            _ => Err(Exit::Stop("it goes out of a list".into())),
+        if let Some(range) = range_of(range) {
+            return bounds(&range, size).ok_or_else(|| out_of_range(&range, size));
         }
+        // Any other type that says from where to where, such as `(Bound, Bound)`.
+        let mut there = Vec::new();
+        for index in 0..size {
+            if self.contains(range, &Value::size(index))? {
+                there.push(index);
+            }
+        }
+        Ok(match there[..] {
+            [start, ..] => (start, start + there.len()),
+            [] => (0, 0),
+        })
     }
 
     fn joined(&mut self, values: Values<'a>, between: Option<&Value<'a>>) -> Result<'a> {
@@ -890,7 +895,7 @@ impl<'a> Machine<'a> {
         };
         let place = Value::Place(Rc::new(Place::Entry(map.clone(), key.clone())));
         let new = match (name, given) {
-            ("key", []) => return Ok(Some(key)),
+            ("key" | "into_key", []) => return Ok(Some(key)),
             ("or_insert" | "or_insert_with" | "or_default" | "or_insert_with_key", _)
                 if index.is_some() =>
             {
@@ -922,6 +927,7 @@ impl<'a> Machine<'a> {
         let old = self.put_key(&map, key, new)?;
         Ok(Some(match (name, old) {
             ("insert", Some(old)) => old,
+            ("insert_entry", _) => Value::Struct(it.clone()),
             _ => place,
         }))
     }

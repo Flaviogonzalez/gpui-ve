@@ -28,7 +28,9 @@ impl<'a> Machine<'a> {
             }
         }
         Ok(match (&one, &other) {
-            (Value::Integer(a, _), Value::Integer(b, _)) => Some(a.cmp(b)),
+            (Value::Integer(a, one), Value::Integer(b, other)) => {
+                Some(one.with(*other).order(*a, *b))
+            }
             (Value::Pointer(a, _), Value::Pointer(b, _)) => Some(a.cmp(b)),
             (Value::Unit, Value::Unit) => Some(Ordering::Equal),
             (Value::Text(a), Value::Text(b)) => Some((**a).cmp(&**b)),
@@ -185,6 +187,10 @@ impl<'a> Machine<'a> {
             (Value::Struct(a), Value::Struct(b)) if a.ty.name == b.ty.name => {
                 let (a, b) = (a.values(), b.values());
                 return self.all_equal(&a, &b);
+            }
+            (Value::Cell(a), Value::Cell(b)) if a.ty == b.ty => {
+                let (a, b) = (self.made(a)?, self.made(b)?);
+                return self.equals(&a, &b);
             }
             (Value::Function(a), Value::Function(b)) => Some(std::ptr::eq(a.body, b.body)),
             _ => match (one.number(), other.number()) {

@@ -387,6 +387,7 @@ impl<'a> Machine<'a> {
                 let step = self.step_of(start, &ANY);
                 start + step * *index as i128
             }
+            Place::Text(..) => self.other_place(place),
             Place::Field(it, name) => {
                 let whole = Value::Struct(it.clone());
                 if let Some(at) = self.field_at(&it.ty, name) {

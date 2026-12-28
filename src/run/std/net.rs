@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt,
     hash::{Hash, Hasher},
+    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not},
     str::FromStr,
 };
 
@@ -471,6 +472,14 @@ impl SocketAddrV6 {
         self.scope_id
     }
 
+    pub const fn set_flowinfo(&mut self, flowinfo: u32) {
+        self.flowinfo = flowinfo;
+    }
+
+    pub const fn set_scope_id(&mut self, scope_id: u32) {
+        self.scope_id = scope_id;
+    }
+
     pub const fn set_ip(&mut self, ip: Ipv6Addr) {
         self.ip = ip;
     }
@@ -746,5 +755,165 @@ impl TcpListener {
 impl UdpSocket {
     pub fn bind<A>(_: A) -> std::io::Result<UdpSocket> {
         nobody()
+    }
+}
+
+impl BitAnd for Ipv4Addr {
+    type Output = Ipv4Addr;
+
+    fn bitand(self, other: Ipv4Addr) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.to_bits() & other.to_bits())
+    }
+}
+
+impl BitAndAssign for Ipv4Addr {
+    fn bitand_assign(&mut self, other: Ipv4Addr) {
+        *self = *self & other;
+    }
+}
+
+impl BitOr for Ipv4Addr {
+    type Output = Ipv4Addr;
+
+    fn bitor(self, other: Ipv4Addr) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.to_bits() | other.to_bits())
+    }
+}
+
+impl BitOrAssign for Ipv4Addr {
+    fn bitor_assign(&mut self, other: Ipv4Addr) {
+        *self = *self | other;
+    }
+}
+
+impl Not for Ipv4Addr {
+    type Output = Ipv4Addr;
+
+    fn not(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(!self.to_bits())
+    }
+}
+
+impl BitAnd for Ipv6Addr {
+    type Output = Ipv6Addr;
+
+    fn bitand(self, other: Ipv6Addr) -> Ipv6Addr {
+        Ipv6Addr::from_bits(self.to_bits() & other.to_bits())
+    }
+}
+
+impl BitAndAssign for Ipv6Addr {
+    fn bitand_assign(&mut self, other: Ipv6Addr) {
+        *self = *self & other;
+    }
+}
+
+impl BitOr for Ipv6Addr {
+    type Output = Ipv6Addr;
+
+    fn bitor(self, other: Ipv6Addr) -> Ipv6Addr {
+        Ipv6Addr::from_bits(self.to_bits() | other.to_bits())
+    }
+}
+
+impl BitOrAssign for Ipv6Addr {
+    fn bitor_assign(&mut self, other: Ipv6Addr) {
+        *self = *self | other;
+    }
+}
+
+impl Not for Ipv6Addr {
+    type Output = Ipv6Addr;
+
+    fn not(self) -> Ipv6Addr {
+        Ipv6Addr::from_bits(!self.to_bits())
+    }
+}
+
+impl PartialEq<Ipv4Addr> for IpAddr {
+    fn eq(&self, other: &Ipv4Addr) -> bool {
+        matches!(self, IpAddr::V4(it) if it == other)
+    }
+}
+
+impl PartialEq<Ipv6Addr> for IpAddr {
+    fn eq(&self, other: &Ipv6Addr) -> bool {
+        matches!(self, IpAddr::V6(it) if it == other)
+    }
+}
+
+/// What an address can be written as. A name is of nobody, because no one can be asked.
+trait Host {
+    fn host(&self) -> std::io::Result<IpAddr>;
+}
+
+impl Host for IpAddr {
+    fn host(&self) -> std::io::Result<IpAddr> {
+        Ok(*self)
+    }
+}
+
+impl Host for Ipv4Addr {
+    fn host(&self) -> std::io::Result<IpAddr> {
+        Ok(IpAddr::V4(*self))
+    }
+}
+
+impl Host for Ipv6Addr {
+    fn host(&self) -> std::io::Result<IpAddr> {
+        Ok(IpAddr::V6(*self))
+    }
+}
+
+impl Host for str {
+    fn host(&self) -> std::io::Result<IpAddr> {
+        match self.parse::<IpAddr>() {
+            Ok(it) => Ok(it),
+            Err(_) => nobody(),
+        }
+    }
+}
+
+pub trait ToSocketAddrs {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>>;
+}
+
+impl ToSocketAddrs for SocketAddr {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        Ok(vec![*self].into_iter())
+    }
+}
+
+impl ToSocketAddrs for SocketAddrV4 {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        Ok(vec![SocketAddr::V4(*self)].into_iter())
+    }
+}
+
+impl ToSocketAddrs for SocketAddrV6 {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        Ok(vec![SocketAddr::V6(*self)].into_iter())
+    }
+}
+
+impl<T: Host> ToSocketAddrs for (T, u16) {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        let ip = self.0.host()?;
+        Ok(vec![SocketAddr::new(ip, self.1)].into_iter())
+    }
+}
+
+impl ToSocketAddrs for str {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        match self.parse::<SocketAddr>() {
+            Ok(it) => Ok(vec![it].into_iter()),
+            Err(_) => nobody(),
+        }
+    }
+}
+
+impl ToSocketAddrs for [SocketAddr] {
+    fn to_socket_addrs(&self) -> std::io::Result<std::vec::IntoIter<SocketAddr>> {
+        Ok(self.to_vec().into_iter())
     }
 }

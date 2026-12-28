@@ -202,7 +202,6 @@ fn lists(lines: &mut Vec<String>) {
 }
 
 pub fn lines() -> Vec<String> {
-    panic::set_hook(Box::new(|_| {}));
     let mut lines = Vec::new();
     if let Err(it) = files(&mut lines) {
         lines.push(format!("{:?} {}", it.kind(), it.kind() == ErrorKind::NotFound));
@@ -211,6 +210,5 @@ pub fn lines() -> Vec<String> {
     wrongs(&mut lines);
     places(&mut lines);
     lists(&mut lines);
-    let _ = panic::take_hook();
     lines
 }

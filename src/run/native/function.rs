@@ -6,8 +6,8 @@ use crate::{
     Length,
     run::{
         eval::{Machine, Result},
-        ty::{ANY, ARRAY, Ty, Whole},
-        value::{Hsla, Iter, Kind, Place, Value, Values, shared},
+        ty::{ANY, ARRAY, POINTER, SLICE, Ty, Whole},
+        value::{Hsla, Iter, Kind, Place, Range, Value, Values, item, shared},
     },
 };
 
@@ -32,6 +32,8 @@ pub fn default_of<'a>(ty: &str) -> Option<Value<'a>> {
         "Option" => Value::Option(None),
         ty if let Some(kind) = Kind::of(ty) => Value::of_kind(kind, []),
         "HashMap" | "BTreeMap" => map(ty == "BTreeMap"),
+        SLICE => Value::list([]),
+        "Iter" | "IntoIter" => Value::items([]),
         "char" => Value::Char('\0'),
         "Duration" => Value::Duration(Duration::ZERO),
         "Pixels" => Value::Length(Length::Px(0.)),
@@ -50,20 +52,33 @@ impl<'a> Machine<'a> {
         if let Some(value) = super::gpui::constant(before, last) {
             return value;
         }
-        if let Some(value) = number::constant(before, last) {
+        if let Some(value) = number::constant(&path) {
             return value;
         }
         match (before, last) {
             // By their own name, when someone uses all of them.
             (None, "Less" | "Equal" | "Greater") => made("Ordering", last, Vec::new()),
+            (_, "RangeFull") => Value::Range(Rc::default()),
             (None, "None") | (Some("Option"), "None") => Value::Option(None),
             (Some("Duration"), "ZERO") | (_, "UNIX_EPOCH") => Value::Duration(Duration::ZERO),
             (Some("Duration"), "MAX") => Value::Duration(Duration::MAX),
+            (Some("char"), "MIN") => Value::Char(char::MIN),
+            (Some("char"), "MAX_LEN_UTF8") => Value::size(char::MAX_LEN_UTF8),
+            (Some("char"), "MAX_LEN_UTF16") => Value::size(char::MAX_LEN_UTF16),
+            (Some("char"), "UNICODE_VERSION") => {
+                let (a, b, c) = char::UNICODE_VERSION;
+                Value::tuple([a, b, c].map(|it| Value::Integer(it.into(), Whole::U8)))
+            }
             (Some("char"), "MAX") => Value::Char(char::MAX),
             (Some("char"), "REPLACEMENT_CHARACTER") => Value::Char(char::REPLACEMENT_CHARACTER),
             (_, "MAIN_SEPARATOR") => Value::Char(std::path::MAIN_SEPARATOR),
             (None, "Empty") => Value::list([]),
             (_, "Some" | "Ok" | "Err" | "Reverse") => Value::Native(Rc::new(path)),
+            // The ones that have something are functions.
+            (Some("Cow"), "Borrowed" | "Owned")
+            | (Some("Bound"), "Included" | "Excluded")
+            | (Some("ControlFlow"), "Break" | "Continue")
+            | (Some("Poll"), "Ready") => Value::Native(Rc::new(path)),
             (Some(ty), _) if is_type(ty) && is_type(last) => made(ty, last, Vec::new()),
             (Some("fmt"), "Error") => {
                 let text = Value::text(std::fmt::Error.to_string());
@@ -139,7 +154,9 @@ impl<'a> Machine<'a> {
             && matches!(last, "new" | "const_new" | "default" | "from")
         {
             return Ok(match (cell, given.pop()) {
-                ("LazyCell" | "LazyLock", Some(make)) => hold::lazy(cell, make),
+                ("LazyCell" | "LazyLock", Some(make)) if last != "from" => {
+                    hold::lazy(cell, make, made_of.arg(0))
+                }
                 ("OnceCell" | "OnceLock", None) => Value::cell(cell, Value::Option(None)),
                 (_, None) => {
                     let inside = made_of.arg(0).clone();
@@ -150,9 +167,47 @@ impl<'a> Machine<'a> {
                         Some(number) => Ty::new(&number, Vec::new()),
                         None => made_of.arg(0).clone(),
                     };
-                    Value::cell(cell, self.typed(value, &ty)?)
+                    let value = match cell {
+                        "AtomicPtr" => self.pointer_to(&value, &Ty::new(POINTER, vec![ty])),
+                        _ => self.typed(value, &ty)?,
+                    };
+                    let is_once = cell.starts_with("Once");
+                    Value::cell(cell, if is_once { Value::some(value) } else { value })
                 }
             });
+        }
+        if let (Some(cell), [_]) = (cell_of(of_name), &given[..]) {
+            match (last, &places[0], &given[0]) {
+                ("from_mut", place, _) => return Ok(hold::over(cell, place)),
+                ("from_mut_slice", _, Value::List(list)) => {
+                    let all = (0..list.len()).map(|index| hold::over(cell, &item(list, index)));
+                    return Ok(Value::of_kind(Kind::View, all));
+                }
+                ("get_mut_slice", _, Value::List(list)) => {
+                    let all = list.all().into_iter().map(|it| match it {
+                        Value::Cell(it) => Value::Place(Rc::new(Place::Slot(it.value.clone()))),
+                        it => it,
+                    });
+                    return Ok(Value::of_kind(Kind::View, all));
+                }
+                ("get" | "get_mut" | "force" | "force_mut", _, Value::Cell(it))
+                    if cell.starts_with("Lazy") =>
+                {
+                    let is_made = it.make.borrow().is_none();
+                    if last.starts_with("get") && !is_made {
+                        return Ok(Value::Option(None));
+                    }
+                    let value = match (self.made(it)?, last.ends_with("mut")) {
+                        (_, true) => Value::Place(Rc::new(Place::Slot(it.value.clone()))),
+                        (value, _) => value,
+                    };
+                    return Ok(match last.starts_with("get") {
+                        true => Value::some(value),
+                        false => value,
+                    });
+                }
+                _ => {}
+            }
         }
         if let Some(value) = number::function(of_name, last, &given) {
             return Ok(value);
@@ -171,6 +226,10 @@ impl<'a> Machine<'a> {
             }
             // An array says that it is a `Vec`.
             (None, "vec", [Value::List(list)]) => Value::list(list.all()),
+            (None, "arguments", [text]) => Value::text_as(super::text_of(text), "Arguments"),
+            (None, "literal_arguments", [text]) => {
+                Value::text_as(super::text_of(text), "LiteralArguments")
+            }
             (None, "print", _) => Value::Unit,
             (_, "spin_loop", _) => {
                 self.glance()?;
@@ -187,7 +246,7 @@ impl<'a> Machine<'a> {
             (None | Some("Result"), "Err", [value]) => Value::error(value.clone()),
             (_, "Reverse", [value]) => made(last, last, vec![("0".into(), value.clone())]),
             // Its text can be anything that has a `write_str`.
-            (None, "write", [_, text]) => {
+            (None | Some("fmt"), "write", [_, text]) => {
                 let to = places[0].clone();
                 let written = match to.read() {
                     read @ (Value::Struct(_) | Value::Variant(_))
@@ -202,6 +261,15 @@ impl<'a> Machine<'a> {
                     done => done,
                 }
             }
+            (Some("fmt"), "format", [text]) => {
+                let text = self.shown(text, &Default::default())?;
+                text.map_or(Value::Unknown, Value::text)
+            }
+            (Some("RangeInclusive"), "new", [start, end]) => Value::Range(Rc::new(Range {
+                start: Some(start.clone()),
+                end: Some(end.clone()),
+                is_closed: true,
+            })),
             (_, "max" | "min", [one, other]) if before == Some("cmp") || before.is_none() => {
                 self.method(one.clone(), last, vec![other.clone()], &ANY, want)?
             }
@@ -209,8 +277,14 @@ impl<'a> Machine<'a> {
                 true => Value::Default,
                 false => self.default_of(want)?,
             },
+            (Some(of), "default", []) if want.is(of) && !want.args.is_empty() => {
+                self.default_of(want)?
+            }
+            (Some("Error"), "default", []) => self.native_path(vec!["fmt".into(), "Error".into()]),
             (Some("Duration"), "default", []) => Value::Duration(Duration::ZERO),
-            (Some("Duration"), _, [_, ..]) if last.starts_with("from") || last == "new" => {
+            (Some("Duration"), _, [_, ..])
+                if last.trim_start_matches("try_").starts_with("from") || last == "new" =>
+            {
                 number::duration(last, &given).unwrap_or(Value::Unknown)
             }
             // Nothing takes any time in a picture.
@@ -274,16 +348,44 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            (Some("String"), "from_utf16" | "from_utf16_lossy", [units]) => {
+            (Some("String"), "from_utf8_lossy_owned", [given]) => {
+                let bytes = self.values(given)?.unwrap_or_default();
+                match super::bytes(&bytes) {
+                    Some(bytes) => Value::text(String::from_utf8_lossy(&bytes)),
+                    None => Value::Unknown,
+                }
+            }
+            (Some("String"), _, [units]) if last.starts_with("from_utf16") => {
                 let units = self.values(units)?.unwrap_or_default();
                 let units = units.iter().map(|it| it.whole()?.try_into().ok());
-                let Some(units) = units.collect::<Option<Vec<u16>>>() else {
+                let Some(mut units) = units.collect::<Option<Vec<u16>>>() else {
                     return Ok(Value::Unknown);
                 };
+                // By their bytes, that can be one too many.
+                let mut is_odd = false;
+                if last.contains("le") || last.contains("be") {
+                    is_odd = units.len() % 2 == 1;
+                    let pairs = units.as_chunks::<2>().0.iter();
+                    let pairs = pairs.map(|it| match last.contains("le") {
+                        true => it[1] << 8 | it[0],
+                        false => it[0] << 8 | it[1],
+                    });
+                    units = pairs.collect();
+                }
+                if last.ends_with("lossy") {
+                    let end = if is_odd { "\u{fffd}" } else { "" };
+                    return Ok(Value::text(String::from_utf16_lossy(&units) + end));
+                }
                 match String::from_utf16(&units) {
-                    _ if last != "from_utf16" => Value::text(String::from_utf16_lossy(&units)),
+                    _ if is_odd => {
+                        let text = "invalid utf-16: odd number of bytes";
+                        Value::error(fault("FromUtf16Error", "OddBytes", text))
+                    }
                     Ok(text) => Value::good(Value::text(text)),
-                    Err(error) => Value::error(fault("FromUtf16Error", "", &error.to_string())),
+                    Err(error) => {
+                        let text = error.to_string();
+                        Value::error(fault("FromUtf16Error", "LoneSurrogate", &text))
+                    }
                 }
             }
             (Some("char"), "decode_utf16", [units]) => {
@@ -301,12 +403,45 @@ impl<'a> Machine<'a> {
                 }))
             }
             // Only a part of what is borrowed.
-            (Some("Ref" | "RefMut" | "MutexGuard"), "map", [_, by]) => {
+            (Some(of), "map" | "map_split" | "filter_map", [_, by])
+                if of.starts_with("Ref") || of.ends_with("Guard") =>
+            {
                 let whole = places[0].clone();
-                self.call(by, vec![whole], want)?
+                match (last, self.call(by, vec![whole.clone()], want)?) {
+                    ("filter_map", Value::Option(Some(it))) => Value::Good(it),
+                    ("filter_map", Value::Option(None)) => Value::error(whole),
+                    (_, it) => it,
+                }
             }
+            (
+                Some("Pin"),
+                "get_ref" | "get_mut" | "get_unchecked_mut" | "into_ref" | "into_inner" | "as_ref"
+                | "as_mut" | "new_unchecked",
+                [_],
+            ) => places[0].clone(),
             (Some("Ref"), "clone", [it]) => it.clone(),
+            (Some("slice" | "array"), "from_mut", [_]) => {
+                Value::of_kind(Kind::View, [places[0].clone()])
+            }
+            (Some("Box"), "from", [value]) => {
+                let to = if made_of.arg(0).is_any() {
+                    want
+                } else {
+                    &made_of
+                };
+                match to.held().foreign() {
+                    Some(SLICE | "str") => self.convert(value.clone(), to)?,
+                    _ => value.clone(),
+                }
+            }
             (Some("Box" | "Pin"), "new" | "pin" | "from" | "leak", [value]) => value.clone(),
+            (Some("PeekMut"), "pop", [_]) => match &places[0] {
+                Value::Place(place) if let Place::Item(heap, _) = &**place => {
+                    let first = self.heap_method(heap, "pop", &[])?;
+                    first.and_then(|it| it.part(0)).unwrap_or(Value::Unknown)
+                }
+                _ => Value::Unknown,
+            },
             (Some(ty), "new", [value]) if ty.starts_with("NonZero") => {
                 let whole = number::not_zero_in(of);
                 let value = match (value, whole) {
@@ -422,8 +557,14 @@ impl<'a> Machine<'a> {
         places: &[Value<'a>],
         given: &[Value<'a>],
     ) -> Result<'a, Option<Value<'a>>> {
-        if of == "Weak" && name == "new" {
-            return Ok(Some(Value::Weak(std::rc::Weak::new())));
+        if of == "Weak" {
+            return Ok(match (name, given) {
+                ("new", _) => Some(Value::Weak(std::rc::Weak::new())),
+                ("ptr_eq", [Value::Weak(one), Value::Weak(other)]) => {
+                    Some(Value::Bool(one.ptr_eq(other)))
+                }
+                _ => None,
+            });
         }
         if !matches!(of, "Rc" | "Arc") {
             return Ok(None);
@@ -462,14 +603,15 @@ impl<'a> Machine<'a> {
             ("ptr_eq", [Value::Counted(one), Value::Counted(other)]) => {
                 Value::Bool(Rc::ptr_eq(one, other))
             }
-            ("try_unwrap", [Value::Counted(it)]) => match count(it) <= 1 {
+            // The one that is given is of nobody else by now.
+            ("try_unwrap", [Value::Counted(it)]) => match count(it) == 0 {
                 true => Value::good((**it).clone()),
                 false => Value::error(given[0].clone()),
             },
             ("into_inner", [Value::Counted(it)]) => {
-                Value::option((count(it) <= 1).then(|| (**it).clone()))
+                Value::option((count(it) == 0).then(|| (**it).clone()))
             }
-            ("unwrap_or_clone", [Value::Counted(it)]) => match count(it) <= 1 {
+            ("unwrap_or_clone", [Value::Counted(it)]) => match count(it) == 0 {
                 true => (**it).clone(),
                 false => self.cloned(it),
             },
@@ -504,7 +646,7 @@ impl<'a> Machine<'a> {
             return Ok(None);
         }
         Ok(Some(match (name, given) {
-            ("from_fn", [function]) if before == Some("array") => {
+            ("from_fn" | "repeat", [function]) if before == Some("array") => {
                 let size = want
                     .arg(1)
                     .foreign()
@@ -515,6 +657,10 @@ impl<'a> Machine<'a> {
                 };
                 let mut values = Vec::new();
                 for index in 0..size {
+                    if name == "repeat" {
+                        values.push(self.cloned(function));
+                        continue;
+                    }
                     let index = vec![Value::size(index)];
                     values.push(self.call(function, index, want.arg(0))?);
                 }

@@ -17,14 +17,24 @@ use syn::{
 use super::macros::Macros;
 
 /// What `run/std/mod.rs` says.
-const STD: [(&str, &str); 15] = [
+const STD: [(&str, &str); 25] = [
+    ("ascii", include_str!("../run/std/ascii.rs")),
+    ("backtrace", include_str!("../run/std/backtrace.rs")),
     ("cell", include_str!("../run/std/cell.rs")),
+    ("cmp", include_str!("../run/std/cmp.rs")),
+    ("collections", include_str!("../run/std/collections.rs")),
     ("env", include_str!("../run/std/env.rs")),
     ("ffi", include_str!("../run/std/ffi.rs")),
     ("fmt", include_str!("../run/std/fmt.rs")),
     ("fs", include_str!("../run/std/fs.rs")),
+    ("hint", include_str!("../run/std/hint.rs")),
+    ("io", include_str!("../run/std/io.rs")),
+    ("mem", include_str!("../run/std/mem.rs")),
     ("net", include_str!("../run/std/net.rs")),
     ("num", include_str!("../run/std/num.rs")),
+    ("ops", include_str!("../run/std/ops.rs")),
+    ("os::raw", include_str!("../run/std/raw.rs")),
+    ("os::windows::ffi", include_str!("../run/std/windows.rs")),
     ("panic", include_str!("../run/std/panic.rs")),
     ("path", include_str!("../run/std/path.rs")),
     ("process", include_str!("../run/std/process.rs")),
@@ -159,12 +169,16 @@ impl Source {
         for (name, code) in STD {
             let parsed = syn::parse_file(code).expect("it is Rust");
             let path = std::iter::once("std").chain(name.split("::"));
-            own.add(path.map(str::to_owned).collect(), parsed.items);
+            let path: Name = path.map(str::to_owned).collect();
+            // The ones around it can have nothing of their own.
+            for end in 1..path.len() {
+                own.modules.entry(path[..end].to_vec()).or_default();
+            }
+            own.add(path, parsed.items);
         }
         own.expand();
         own.modules.remove(&Vec::new());
         self.crates.insert("std".to_owned());
-        self.modules.entry(vec!["std".to_owned()]).or_default();
         self.modules.extend(own.modules);
     }
 

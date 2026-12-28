@@ -140,10 +140,6 @@ macro_rules! wholes {
             }
 
             pub fn most(self) -> i128 {
-                // What is over it is not known here.
-                if self == Self::U128 {
-                    return i128::MAX;
-                }
                 match self { Self::Any => i32::MAX.into(), $(Self::$name => $ty::MAX as i128),+ }
             }
 
@@ -165,12 +161,28 @@ wholes! {
 }
 
 impl Whole {
-    pub fn is_signed(self) -> bool {
-        self.least() < 0
+    /// The number that is kept. A `u128` is kept by its bits, so half of them are under zero.
+    pub fn fits(self, number: i128) -> bool {
+        match self {
+            Self::Any => true,
+            Self::U128 => number >= 0,
+            _ => (self.least()..=self.most()).contains(&number),
+        }
     }
 
-    pub fn fits(self, number: i128) -> bool {
-        self == Self::Any || (self.least()..=self.most()).contains(&number)
+    /// Whether a number of another type is in this one.
+    pub fn fits_from(self, from: Self, number: i128) -> bool {
+        match from {
+            Self::U128 if number < 0 => matches!(self, Self::U128 | Self::Any),
+            _ => self.fits(number),
+        }
+    }
+
+    pub fn order(self, one: i128, other: i128) -> std::cmp::Ordering {
+        match self {
+            Self::U128 => (one as u128).cmp(&(other as u128)),
+            _ => one.cmp(&other),
+        }
     }
 
     /// The type of what two numbers make, where one can be without its own.

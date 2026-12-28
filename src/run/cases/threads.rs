@@ -135,10 +135,12 @@ fn together(lines: &mut Vec<String>) {
     let told = stop.clone();
     let spins = thread::spawn(move || {
         let mut count = 0u64;
-        while !told.load(Ordering::Relaxed) {
+        loop {
             count += 1;
+            if told.load(Ordering::Relaxed) {
+                break count > 0;
+            }
         }
-        count > 0
     });
     thread::sleep(Duration::from_millis(5));
     stop.store(true, Ordering::Relaxed);

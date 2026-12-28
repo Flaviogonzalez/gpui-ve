@@ -103,6 +103,20 @@ pub fn told<'a>(value: &Value<'a>) -> Option<std::result::Result<String, Value<'
 
 /// What `{:?}` writes for an error, and what is debugged inside of it.
 pub fn debugged<'a>(value: &Value<'a>) -> Option<(String, Option<Value<'a>>, &'static str)> {
+    if let Value::Struct(it) = value
+        && let Some(ty @ ("Repeat" | "Empty" | "Sink")) = it.ty.foreign()
+    {
+        let is_empty = it.fields.borrow().is_empty();
+        return Some((
+            if is_empty {
+                ty.into()
+            } else {
+                format!("{ty} {{ .. }}")
+            },
+            None,
+            "",
+        ));
+    }
     let (of, how, inside) = parts(value)?;
     Some(match &how[..] {
         "Message" => (format!("Error {{ kind: {of}, message: "), inside, " }"),
@@ -554,8 +568,66 @@ impl<'a> Machine<'a> {
                 }
                 self.seek(&field(&it, "inner"), to)
             }
+            "Take" => {
+                let (limit, length) = (count_in(&it, "limit"), count_in(&it, "length"));
+                let here = (length - limit) as i128;
+                let to = match &how.name[..] {
+                    "Start" => by,
+                    "End" => length as i128 + by,
+                    _ => here + by,
+                };
+                if !(0..=length as i128).contains(&to) {
+                    return Ok(Err(error("Kind", kind("InvalidInput"), None)));
+                }
+                let by = Value::Integer(to - here, Whole::I64);
+                let by = made("SeekFrom", "Current", vec![("0".into(), by)]);
+                Ok(match self.seek(&field(&it, "inner"), &by)? {
+                    Ok(_) => {
+                        it.put("limit", number(length - to as usize));
+                        Ok(to as u64)
+                    }
+                    Err(error) => Err(error),
+                })
+            }
             _ => Ok(Ok(0)),
         }
+    }
+
+    /// One after the other, until one is not whole.
+    fn vectored(
+        &mut self,
+        receiver: &Value<'a>,
+        name: &str,
+        all: &Value<'a>,
+    ) -> Result<'a, Value<'a>> {
+        let mut count = 0;
+        let receiver = source(receiver);
+        for it in self.values(all)?.unwrap_or_default() {
+            let bytes = match it.read() {
+                Value::Struct(it) => it.get("0").unwrap_or(Value::Unknown),
+                _ => it,
+            };
+            let Value::List(room) = bytes.read() else {
+                return Err(not_known());
+            };
+            if room.is_empty() {
+                continue;
+            }
+            match self
+                .method(receiver.clone(), name, vec![bytes], &ANY, &ANY)?
+                .read()
+            {
+                Value::Good(more) => {
+                    let more = more.count().ok_or_else(not_known)?;
+                    count += more;
+                    if more < room.len() {
+                        break;
+                    }
+                }
+                error => return Ok(error),
+            }
+        }
+        Ok(Value::good(Value::size(count)))
     }
 
     /// What the readers and the writers can do, if it is one of them.
@@ -646,6 +718,14 @@ impl<'a> Machine<'a> {
                     Err(error) => Value::error(error),
                 }
             }
+            ("read_vectored", [all]) if reads || is_list => self.vectored(receiver, "read", all)?,
+            ("write_vectored", [all]) if writes => self.vectored(receiver, "write", all)?,
+            ("skip_until", [last]) if looks || is_list => {
+                let last = last.whole().ok_or_else(not_known)? as u8;
+                result(self.pull_until(&source(receiver), Some(last))?, |it| {
+                    Value::size(it.len())
+                })
+            }
             ("fill_buf", []) if looks || is_list => {
                 result(self.ahead(&source(receiver))?, |it| list(&it))
             }
@@ -660,7 +740,12 @@ impl<'a> Machine<'a> {
             ),
             ("take", [limit]) if reads => {
                 let limit = number(limit.count().ok_or_else(not_known)?);
-                structure("Take", vec![("inner", source(receiver)), ("limit", limit)])
+                let fields = [
+                    ("inner", source(receiver)),
+                    ("limit", limit.clone()),
+                    ("length", limit),
+                ];
+                structure("Take", fields.into())
             }
             ("bytes", []) if reads => Value::iter(Iter::Read(source(receiver), Part::Byte)),
             ("lines", []) if looks => Value::iter(Iter::Read(source(receiver), Part::Line)),
@@ -723,6 +808,11 @@ impl<'a> Machine<'a> {
             }
             ("limit", []) => number(count_in(it, "limit")),
             ("set_limit", [limit]) => {
+                let gone = count_in(it, "length") - count_in(it, "limit");
+                it.put(
+                    "length",
+                    number(gone + limit.count().ok_or_else(not_known)?),
+                );
                 it.put("limit", limit.read());
                 Value::Unit
             }
@@ -742,6 +832,14 @@ impl<'a> Machine<'a> {
                 }
                 let inner = it.get("inner").unwrap_or(Value::Unknown);
                 if is_writer { Value::good(inner) } else { inner }
+            }
+            ("into_parts", []) if is_writer => {
+                let ahead = it.get("ahead").unwrap_or(Value::Unknown);
+                it.put("ahead", list(&[]));
+                Value::tuple([
+                    it.get("inner").unwrap_or(Value::Unknown),
+                    Value::good(ahead),
+                ])
             }
             // The ones of the machine are only one.
             ("lock", []) => Value::Struct(it.clone()),
@@ -776,7 +874,12 @@ impl<'a> Machine<'a> {
         Ok(Some(match (name, given) {
             ("kind", []) => kind(&of),
             ("raw_os_error", []) => Value::Option(None),
-            ("get_ref" | "into_inner" | "source" | "get_mut", []) => {
+            // It goes on with where that one comes from.
+            ("source", []) => match inside.filter(|_| how == "Custom") {
+                Some(inside) => self.method(inside, "source", Vec::new(), &ANY, &ANY)?,
+                None => Value::Option(None),
+            },
+            ("get_ref" | "into_inner" | "get_mut", []) => {
                 Value::option(inside.filter(|_| how == "Custom"))
             }
             _ => return Ok(None),
@@ -837,6 +940,7 @@ impl<'a> Machine<'a> {
                 let fields = vec![("inner", inner), ("ahead", list(&[])), ("room", room)];
                 self.watched(structure(of, fields))
             }
+            ("Empty" | "Sink", "default", []) => structure(of, Vec::new()),
             ("io", "empty", []) => structure("Empty", Vec::new()),
             ("io", "sink", []) => structure("Sink", Vec::new()),
             ("io", "repeat", [byte]) => structure("Repeat", vec![("byte", byte.read())]),
@@ -874,8 +978,20 @@ impl<'a> Machine<'a> {
 pub fn made_error<'a>(of: &Value<'a>) -> Option<Value<'a>> {
     match of {
         Value::Variant(it) if it.ty.is("ErrorKind") => Some(error("Kind", of.clone(), None)),
+        Value::Variant(it) if it.ty.is("TryReserveError") => {
+            Some(error("Kind", kind("OutOfMemory"), None))
+        }
+        Value::Struct(it) if it.ty.name.last().is_some_and(|it| it == "NulError") => {
+            Some(simple("InvalidInput", "data provided contains a nul byte"))
+        }
         _ => None,
     }
+}
+
+/// The error of another that an `io::Error` was made with.
+pub fn made_with<'a>(error: &Value<'a>) -> Option<Value<'a>> {
+    let (_, how, inside) = parts(error)?;
+    inside.filter(|_| how == "Custom")
 }
 
 fn is_interrupted(error: &Value) -> bool {

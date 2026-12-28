@@ -126,6 +126,14 @@ impl<'a> Machine<'a> {
             "downcast_mut" => receiver.clone(),
             _ => read.clone(),
         };
+        // An `io::Error` can also be asked for the one that it was made with.
+        if name == "downcast"
+            && !is_it
+            && let Some(inside) = super::io::made_with(read)
+            && is_same(&type_of(&inside), ty)
+        {
+            return Some(Value::good(inside));
+        }
         Some(match name {
             "is" => Value::Bool(is_it),
             "downcast" if is_it => Value::good(gives),
