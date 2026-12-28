@@ -6,7 +6,7 @@ It follows the values and not only the types. So the thumb of a `Switch` that is
 
 ## What it knows by itself
 
-Only what is not in the code of the project, because it is of GPUI or of the standard library (`src/run/native/`): `div`, lengths and colors, the style methods, `child`, `when`, `hover`, the globals and the entities, and from the standard library the numbers, texts, collections, iterators, `Option` and `Result`, cells and locks, `Rc`, `fmt`, paths and times. What is not there is not known, and what depends on it is left out.
+Only what is not in the code of the project, because it is of GPUI or of the standard library (`src/run/native/`): `div`, lengths and colors, the style methods, `child`, `when`, `hover`, the globals and the entities, and from the standard library the numbers, texts, collections, iterators, `Option` and `Result`, cells and locks, `Rc`, `fmt`, paths and times. What is not there, nor in the part of the standard library that is written in Rust (`src/run/std/`), is not known, and what depends on it is left out.
 
 Nothing of a catalog is there. **A theme is not of GPUI**, so there is no rule for it. In gpui-catalog it is a `struct` that its code keeps in a global, and `Theme::read(cx)` is a function that is followed like the rest. A catalog that keeps its colors in another way, or has no theme, needs nothing else.
 
@@ -29,6 +29,7 @@ These decisions are under everything else.
 - **An `async` stops where it waits and goes on from there.** It can only wait in its own body, so only what is around the `.await` keeps where it was: the statement of a block, the turn of a loop, the arm of a `match`, and what the same expression had already (`src/run/wait.rs`). Nothing runs an `async` by itself: the code that is followed has to ask for it, and what `cx.spawn` is given is not followed.
 
 - **A pointer is a number.** Each thing that has a pointer to it gets a room, very far from the others, and the number says which room it is and how many bytes into it (`src/run/memory.rs`). So it can be added to, compared, marked in its lowest bits or mixed with another one, as in Rust. It doesn't keep what it leads to: only `Box::into_raw`, `Rc::into_raw` and the like do. What `alloc` gives has nothing until it is written, and what is there can be asked as another type: it goes to bytes and back, with the sizes and the places of the fields that the compiler gives today on 64 bits (`src/run/layout.rs`). What can't be bytes, as a `String`, can only be asked as what it is.
+- **What the standard library has that is only Rust is written in Rust** (`src/run/std/`), and it is followed with the code that uses it: the addresses of `std::net`, `Wrapping` and `Saturating`, `CString` and `CStr`. It is a crate called `std` that is never compiled, with less than the real one. What is not in it is what the runner knows by itself, or is not known.
 
 The compiler is the judge of all this. The files of `src/run/cases/` are Rust that has nothing to do with an interface, and each one gives some lines. `cargo test` compiles them and also follows them, and the lines have to be the same.
 
@@ -50,9 +51,10 @@ It gives a body for the 53 components of gpui-catalog that are read, tried on 20
 - **Shadows** that are a list of `BoxShadow`, as the ones of a theme. The schema can't write them.
 - What depends on the clock or on what a crate that is not read does, such as the days of a `Calendar`.
 - What a `Drop` does in the middle of a statement, which is followed when the statement ends.
+- **A `u128` of more than 127 bits.** The numbers are kept in an `i128`.
 - **The pointer to the letters of a text**, as `text.as_ptr()`. The one of `text.as_bytes()` is followed.
 - **What `parse()` gives when its type is not written there** and the text is not a number. `text.parse::<Tree>()` is followed.
 
-The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same. So does a cloth that is woven by multiplying matrices whose sizes are `const` generics, and a flame graph whose bars are written by the `Drop` of its guards, a ring that shares keys by their hash, a file of bytes with a picture inside, tasks that share a door while a clock goes on, a world whose things have parts of any type, and an allocator that keeps texts and points in one piece of memory.
+The ones of gpui-catalog have not been compared with the components compiled, only looked at. One that was written to be strange was: a knockout bracket that is made from a text, with a parser, a tree that calls itself, scores of seven segments and generic colors. In a window of GPUI and in the editor it looks the same. So does a cloth that is woven by multiplying matrices whose sizes are `const` generics, and a flame graph whose bars are written by the `Drop` of its guards, a ring that shares keys by their hash, a file of bytes with a picture inside, tasks that share a door while a clock goes on, a world whose things have parts of any type, an allocator that keeps texts and points in one piece of memory, and a map of the ways that addresses of a network go.
 
 The example says for each component what was left out. With a name, it writes its body: `cargo run --example draw -- ../gpui-catalog Button variant=outline`.

@@ -3,7 +3,6 @@
 use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
-    net::IpAddr,
     path::Path,
     rc::Rc,
 };
@@ -299,17 +298,9 @@ impl<'a> Machine<'a> {
                     .unwrap_or_default()
             };
             let number = match (it.ty.foreign().unwrap_or_default(), &it.name[..]) {
-                ("Reverse" | "Wrapping" | "Cow" | "Saturating", _) => None,
+                ("Reverse" | "Cow", _) => None,
                 ("Ordering", _) => Some(told(it.index as i8 - 1)),
                 ("PathBuf", _) => return self.tell_all(to, told(Path::new(&text()))),
-                (_, "Address") => {
-                    let all = match text().parse() {
-                        Ok(IpAddr::V4(it)) => told(it),
-                        Ok(IpAddr::V6(it)) => told(it),
-                        Err(_) => return self.tell(to, None),
-                    };
-                    return self.tell_all(to, all);
-                }
                 ("ControlFlow", "Continue") | ("Bound", "Included") => Some(told(0isize)),
                 ("ControlFlow", "Break") | ("Bound", "Excluded") => Some(told(1isize)),
                 ("Bound", "Unbounded") => Some(told(2isize)),

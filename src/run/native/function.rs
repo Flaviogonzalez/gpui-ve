@@ -27,12 +27,10 @@ pub fn default_of<'a>(ty: &str) -> Option<Value<'a>> {
     Some(match ty {
         "bool" => Value::Bool(false),
         "PathBuf" => written::path(""),
-        "String" | "SharedString" | "str" | "OsString" => Value::text(""),
+        "String" | "SharedString" | "str" => Value::text(""),
+        "OsString" => Value::text_as("", "OsString"),
         "Option" => Value::Option(None),
-        "Vec" | "SmallVec" | "VecDeque" | "LinkedList" => Value::list([]),
-        "HashSet" => Value::of_kind(Kind::Set, []),
-        "BTreeSet" => Value::of_kind(Kind::Sorted, []),
-        "BinaryHeap" => Value::of_kind(Kind::Heap, []),
+        ty if let Some(kind) = Kind::of(ty) => Value::of_kind(kind, []),
         "HashMap" | "BTreeMap" => map(ty == "BTreeMap"),
         "char" => Value::Char('\0'),
         "Duration" => Value::Duration(Duration::ZERO),
@@ -55,9 +53,6 @@ impl<'a> Machine<'a> {
         if let Some(value) = number::constant(before, last) {
             return value;
         }
-        if let Some(value) = written::address_constant(before, last) {
-            return value;
-        }
         match (before, last) {
             // By their own name, when someone uses all of them.
             (None, "Less" | "Equal" | "Greater") => made("Ordering", last, Vec::new()),
@@ -68,7 +63,7 @@ impl<'a> Machine<'a> {
             (Some("char"), "REPLACEMENT_CHARACTER") => Value::Char(char::REPLACEMENT_CHARACTER),
             (_, "MAIN_SEPARATOR") => Value::Char(std::path::MAIN_SEPARATOR),
             (None, "Empty") => Value::list([]),
-            (_, "Some" | "Ok" | "Err" | "Reverse" | "Wrapping") => Value::Native(Rc::new(path)),
+            (_, "Some" | "Ok" | "Err" | "Reverse") => Value::Native(Rc::new(path)),
             (Some(ty), _) if is_type(ty) && is_type(last) => made(ty, last, Vec::new()),
             (Some("fmt"), "Error") => {
                 let text = Value::text(std::fmt::Error.to_string());
@@ -148,9 +143,11 @@ impl<'a> Machine<'a> {
                 }
             });
         }
-        let address = written::address_function(of_name, last, &given);
-        if let Some(value) = number::function(of_name, last, &given).or(address) {
+        if let Some(value) = number::function(of_name, last, &given) {
             return Ok(value);
+        }
+        if let (Some(of), "fmt", [value, Value::Formatter(it)]) = (before, last, &given[..]) {
+            return self.told_to(&value.read(), it, Some(of));
         }
         Ok(match (before, last, &given[..]) {
             (Some("ManuallyDrop"), "new", [value]) => {
@@ -174,9 +171,7 @@ impl<'a> Machine<'a> {
                 Value::good(self.typed(value.clone(), generic)?)
             }
             (None | Some("Result"), "Err", [value]) => Value::error(value.clone()),
-            (_, "Reverse" | "Wrapping", [value]) => {
-                made(last, last, vec![("0".into(), value.clone())])
-            }
+            (_, "Reverse", [value]) => made(last, last, vec![("0".into(), value.clone())]),
             // Its text can be anything that has a `write_str`.
             (None, "write", [_, text]) => {
                 let to = places[0].clone();
@@ -293,7 +288,7 @@ impl<'a> Machine<'a> {
             }
             (Some("Box" | "Pin"), "new" | "pin" | "from" | "leak", [value]) => value.clone(),
             (Some(ty), "new", [value]) if ty.starts_with("NonZero") => {
-                let whole = number::not_zero(ty).or(Whole::of(of.arg(0).foreign().unwrap_or("")));
+                let whole = number::not_zero_in(of);
                 let value = match (value, whole) {
                     (Value::Integer(it, _), Some(whole)) => Value::Integer(*it, whole),
                     _ => value.clone(),
@@ -303,7 +298,11 @@ impl<'a> Machine<'a> {
             (Some("Path" | "PathBuf"), "new" | "from", [value]) => {
                 written::path(super::text_of(value))
             }
-            (Some("OsStr" | "SharedString"), "new" | "new_static", [value]) => value.clone(),
+            (Some(ty @ ("OsStr" | "OsString")), "new" | "from", [value]) => Value::text_as(
+                written::path_text(value),
+                if ty == "OsStr" { "OsStr" } else { "OsString" },
+            ),
+            (Some("SharedString"), "new" | "new_static", [value]) => value.clone(),
             (Some(_), "from" | "from_iter", [value]) => {
                 let is_known = !matches!(of_name, "" | "From");
                 let ty = if is_known { &made_of } else { want };

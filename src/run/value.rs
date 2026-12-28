@@ -107,10 +107,34 @@ pub enum Value<'a> {
 
 pub type Values<'a> = Vec<Value<'a>>;
 
+impl Kind {
+    /// The ones that are only one after the other, and grow.
+    pub fn grows(self) -> bool {
+        matches!(self, Self::Vec | Self::Ring | Self::Linked)
+    }
+
+    /// The one of a type.
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "Vec" | "SmallVec" => Self::Vec,
+            "VecDeque" => Self::Ring,
+            "LinkedList" => Self::Linked,
+            "HashSet" => Self::Set,
+            "BTreeSet" => Self::Sorted,
+            "BinaryHeap" => Self::Heap,
+            _ => return None,
+        })
+    }
+}
+
 /// Which list it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Vec,
+    /// A `VecDeque`.
+    Ring,
+    /// A `LinkedList`.
+    Linked,
     /// It is copied, and not moved.
     Array,
     /// `&mut list[1..3]`: what it has are the places of the other.

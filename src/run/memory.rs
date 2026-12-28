@@ -1071,7 +1071,6 @@ fn is_seen_as(own: &Ty, ty: &Ty) -> bool {
     }
     let name = |ty: &Ty| match ty.foreign() {
         Some("Arc") => "Rc".to_owned(),
-        Some("VecDeque" | "LinkedList") => "Vec".to_owned(),
         Some(POINTER | "NonNull") => POINTER.to_owned(),
         Some(TUPLE) => format!("{TUPLE}{}", ty.args.len()),
         // They are the same value here as what they hold.

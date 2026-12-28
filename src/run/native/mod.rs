@@ -37,6 +37,7 @@ pub use self::{
     hold::cell_of,
     number::{arithmetic, measure},
     task::{failed, polled, source, tried},
+    written::path_text,
 };
 pub use super::pattern::has_ref;
 
@@ -283,6 +284,10 @@ pub fn changes(value: &Value, name: &str) -> bool {
                 | "drain"
                 | "pop_first"
                 | "pop_last"
+                | "range_mut"
+                | "split_off"
+                | "first_entry"
+                | "last_entry"
         ),
         // Whatever it is, it is made there the first time.
         Value::Default => !matches!(name, "clone" | "into" | "to_string" | "len" | "is_empty"),
@@ -309,6 +314,8 @@ fn types(value: &Value) -> Vec<Name> {
         Value::Text(it) => match it.ty {
             "str" => &["str", "SharedString", "String"],
             "String" => &["String", "str", "SharedString"],
+            "OsString" => &["OsString", "OsStr"],
+            "OsStr" => &["OsStr", "OsString"],
             _ => &["SharedString", "str", "String"],
         },
         Value::Char(_) => &["char"],
@@ -333,7 +340,9 @@ fn types(value: &Value) -> Vec<Name> {
             Kind::Set => &["HashSet"],
             Kind::Sorted => &["BTreeSet"],
             Kind::Heap => &["BinaryHeap"],
-            _ => &["Vec", SLICE, "VecDeque"],
+            Kind::Ring => &["VecDeque"],
+            Kind::Linked => &["LinkedList"],
+            _ => &["Vec", SLICE],
         },
         _ => &[],
     };
@@ -498,6 +507,9 @@ impl<'a> Machine<'a> {
         if let Some(value) = self.own_method(&read, name, &given)? {
             return Ok(value);
         }
+        if let ("fmt", [Value::Formatter(it)]) = (name, &given[..]) {
+            return self.told_to(&read, it, None);
+        }
         if let Value::Pointer(..) = &read
             && let Some(value) = self.pointer_method(&read, name, &given, turbofish, want)?
         {
@@ -578,7 +590,13 @@ impl<'a> Machine<'a> {
                 _ => read,
             };
             let changed = match &read {
-                Value::Text(text) => self.change_text(place, text, name, &given)?,
+                Value::Text(text) => {
+                    let changed = self.change_text(place, text, name, &given)?;
+                    if let ("OsString", Value::Text(now)) = (text.ty, place.read()) {
+                        place.write(Value::text_as(now.text, text.ty));
+                    }
+                    changed
+                }
                 Value::Option(_) | Value::Good(_) | Value::Error(_) | Value::Default => {
                     self.change_option(place, &read, name, &given)?
                 }
@@ -635,12 +653,18 @@ impl<'a> Machine<'a> {
             Value::Variant(it) if it.ty.is("PathBuf") => {
                 written::path_method(&text_of(&it.fields[0].1), name, &given)
             }
-            Value::Variant(it) if it.name == "Address" => written::address_method(read, name),
+            Value::Variant(it) if it.ty.is("Component") && name == "as_os_str" => {
+                Some(Value::text_as(written::path_text(read), "OsStr"))
+            }
             // It is only what it has, except when someone asks which of the two it is.
             Value::Variant(it) if it.ty.is("Cow") && !it.fields.is_empty() => match name {
                 "is_borrowed" => Some(Value::Bool(it.name == "Borrowed")),
                 "is_owned" => Some(Value::Bool(it.name == "Owned")),
                 "clone" => None,
+                "into_owned" if it.name == "Borrowed" => {
+                    let inside = it.fields[0].1.read();
+                    return self.method(inside, "to_owned", given, turbofish, want);
+                }
                 "into_owned" => Some(it.fields[0].1.read()),
                 _ => {
                     let inside = it.fields[0].1.read();
@@ -764,10 +788,21 @@ impl<'a> Machine<'a> {
                 ("then" | "then_some", _) => Some(Value::Option(None)),
                 _ => None,
             },
+            Value::Text(text)
+                if text.ty.starts_with("Os") && written::os_method(text, name).is_some() =>
+            {
+                written::os_method(text, name)
+            }
             Value::Text(text) => {
                 let asked = Ty::new(TRY, vec![turbofish.clone()]);
                 let want = if turbofish.is_any() { want } else { &asked };
-                self.text_method(text, name, &given, want)?
+                match self.text_method(text, name, &given, want)? {
+                    // What it gives is of the system too.
+                    Some(Value::Text(it)) if text.ty.starts_with("Os") => {
+                        Some(Value::text_as(it.text, "OsString"))
+                    }
+                    given => given,
+                }
             }
             Value::Char(char) => text::char_method(*char, name, &given),
             Value::Color(color) => gpui::color_method(*color, name, &given),
@@ -948,6 +983,10 @@ impl<'a> Machine<'a> {
                 }
             });
         }
+        if let Some(whole) = number::not_zero_in(to) {
+            let fitted = number::fitted(&value.open(), whole.name());
+            return Ok(fitted.map_or(Value::Unknown, |it| number::never_zero(it, false)));
+        }
         let fitted = number::fitted(&value.open(), to.foreign().unwrap_or_default());
         Ok(fitted.unwrap_or(Value::Unknown))
     }
@@ -973,6 +1012,7 @@ impl<'a> Machine<'a> {
             },
             "String" | "SharedString" | "str" | "OsString" => match open {
                 Value::Text(it) => match name {
+                    "OsString" => Value::text_as(it.text, "OsString"),
                     "SharedString" => Value::text_as(it.text, "SharedString"),
                     "str" => Value::str(it.text),
                     _ => Value::text(it.text),

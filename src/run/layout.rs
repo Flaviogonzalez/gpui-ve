@@ -244,7 +244,7 @@ impl<'a> Machine<'a> {
                 let all = self.layouts(&[ty.arg(0).clone(), ty.arg(1).clone()])?;
                 Some(choice(&[vec![all[0]], vec![all[1]]], None))
             }
-            Some("ManuallyDrop" | "Wrapping" | "Reverse" | "Saturating" | "Pin") => inside(self),
+            Some("ManuallyDrop" | "Reverse" | "Pin") => inside(self),
             Some("Cell" | "UnsafeCell" | "MaybeUninit") => inside(self).map(|it| it.with(0, 0)),
             Some("RefCell") => {
                 let all = [Layout::of(8, 8), inside(self)?.with(0, 0)];
