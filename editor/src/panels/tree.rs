@@ -11,7 +11,7 @@ use gpui_ve::{Content, Node};
 
 use crate::canvas::describe;
 use crate::document::{Document, Path};
-use crate::ui::{padlock, panel_title};
+use crate::ui::padlock;
 use crate::{screen, theme};
 
 pub(crate) fn tree(document: &Document, entity: &Entity<Document>) -> impl IntoElement + use<> {
@@ -28,19 +28,12 @@ pub(crate) fn tree(document: &Document, entity: &Entity<Document>) -> impl IntoE
     }
     let rows = tree.rows;
     div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(panel_title("Layers"))
-        .child(
-            div()
-                .id("layers")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_2()
-                .children(rows),
-        )
+        .id("layers")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_2()
+        .children(rows)
 }
 
 struct Tree<'a> {

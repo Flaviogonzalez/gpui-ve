@@ -13,6 +13,8 @@ use gpui::{
 };
 use gpui_ve::{Condition, Content, Input, Length, Method, Node, StyleValue};
 
+pub(super) use states::hint;
+
 use crate::canvas::notes;
 use crate::data::visible;
 use crate::document::Document;
@@ -148,8 +150,15 @@ fn read_only(node: &Node) -> Vec<Div> {
         let text = SharedString::from(conditions(&others));
         sections.push(section("Only there").child(text));
     }
-    if !node.properties.is_empty() {
-        let rows = node.properties.iter().map(|(name, input)| {
+    // The rest has its own control.
+    let given = node.properties.iter();
+    let given = given.filter(|(_, input)| match input {
+        Input::Literal(value) => !value.is_string() && !value.is_boolean(),
+        _ => true,
+    });
+    let given: Vec<_> = given.collect();
+    if !given.is_empty() {
+        let rows = given.into_iter().map(|(name, input)| {
             let input = match input {
                 Input::Literal(value) => value.to_string(),
                 Input::Property(name) => format!("{{{name}}}"),

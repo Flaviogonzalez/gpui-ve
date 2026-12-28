@@ -6,6 +6,11 @@ use crate::theme;
 
 /// The name of a panel, in its first row.
 pub(crate) fn panel_title(title: impl Into<SharedString>) -> Div {
+    panel_header().child(tab(title).bg(theme::control()))
+}
+
+/// The first row of a panel, with its name or its tabs.
+pub(crate) fn panel_header() -> Div {
     div()
         .h(px(48.))
         .flex_none()
@@ -15,14 +20,10 @@ pub(crate) fn panel_title(title: impl Into<SharedString>) -> Div {
         .border_b_1()
         .border_color(theme::border())
         .font_weight(FontWeight::SEMIBOLD)
-        .child(
-            div()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .bg(theme::control())
-                .child(title.into()),
-        )
+}
+
+pub(crate) fn tab(title: impl Into<SharedString>) -> Div {
+    div().px_3().py_1().rounded_md().child(title.into())
 }
 
 /// A padlock, which is open or closed.

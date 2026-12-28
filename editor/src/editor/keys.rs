@@ -59,6 +59,9 @@ impl Editor {
     }
 
     pub(super) fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.key_in_dialog(event, cx) {
+            return;
+        }
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if modifiers.secondary(cx) && !modifiers.alt {

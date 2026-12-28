@@ -8,6 +8,7 @@ use std::{fs, io};
 
 use gpui_ve::{Catalog, Component, Content, Destination, Length, Node, Place, Spot};
 
+use crate::project::{Project, empty_view};
 use crate::property::Property;
 use copies::{component, copy, forget_texts};
 use states::{Code, settle};
@@ -22,6 +23,8 @@ pub type Path = Vec<usize>;
 pub struct Document {
     /// The view is the first component. The others are around it in the canvas.
     catalog: Catalog,
+    /// The components of the project that come from a catalog. They are not in the file.
+    installed: Vec<Component>,
     file: Option<PathBuf>,
     /// As it is in its file.
     saved: String,
@@ -53,6 +56,7 @@ impl Document {
         let mut document = Self {
             saved: written(&catalog),
             catalog,
+            installed: Vec::new(),
             file: None,
             is_changed: false,
             code: Code::default(),
@@ -69,6 +73,28 @@ impl Document {
         self.file = Some(file.into());
         self.refresh();
         self
+    }
+
+    /// A view, or the first one of the project that is in a folder.
+    pub fn open_any(path: &FilePath) -> Result<Self, String> {
+        if !path.is_dir() {
+            return Self::open(path);
+        }
+        let project = Project::find(path)?;
+        let mut error = None;
+        for view in project.views() {
+            match Self::open(&view) {
+                Ok(document) => return Ok(document),
+                Err(found) => error = error.or(Some(format!("{}: {found}", view.display()))),
+            }
+        }
+        error.map_or_else(|| Ok(Self::new_in(&project)), Err)
+    }
+
+    /// A new view of a project. Its file is written when it is saved.
+    pub fn new_in(project: &Project) -> Self {
+        let (name, file) = project.free_view();
+        Self::new(empty_view(&name)).with_file(file)
     }
 
     /// Reads a view and checks it, so what is wrong is said before drawing it. The file has a
@@ -91,7 +117,8 @@ impl Document {
             let name = &opaque.name;
             return Err(format!("`{name}` has no body, so there is nothing to draw"));
         }
-        let problems = document.catalog.check();
+        // What it uses of the project is not known yet.
+        let problems = document.catalog.check_with(&[]);
         if problems.is_empty() {
             Ok(document.with_file(file))
         } else {
@@ -167,6 +194,10 @@ impl Document {
             change(component, path)?;
             let new = component.name.clone();
             if new != old {
+                // What uses another one with this name would be a copy of this.
+                if catalog.uses(&new) > 0 {
+                    return None;
+                }
                 catalog.rename(&old, &new);
             }
             Some(Some(selected))
@@ -313,7 +344,10 @@ impl Document {
         if written(&catalog) == written(&self.catalog) {
             return true;
         }
-        if !catalog.check().is_empty() {
+        // The code of the project can change, so what was already wrong doesn't stop the rest.
+        let known = self.catalog.check_with(&self.installed);
+        let problems = catalog.check_with(&self.installed);
+        if problems.iter().any(|problem| !known.contains(problem)) {
             return false;
         }
         let before = self.replace(catalog, selected);
@@ -361,6 +395,9 @@ impl Document {
         let Some(file) = &self.file else {
             return Err(io::Error::other("it has no file"));
         };
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
         let mut name = file.file_name().unwrap_or_default().to_owned();
         name.push(".new");
         let new = file.with_file_name(name);
@@ -476,6 +513,7 @@ pub(crate) fn spot(to: &Destination) -> Option<Spot> {
 fn free_name(catalog: &Catalog, name: &str) -> String {
     let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
     let names = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}{n}")));
-    let mut free = names.filter(|name| catalog.component(name).is_none());
+    let is_free = |name: &String| catalog.component(name).is_none() && catalog.uses(name) == 0;
+    let mut free = names.filter(is_free);
     free.next().expect("there is always another number")
 }

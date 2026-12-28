@@ -23,6 +23,49 @@ impl Document {
         components.position(|component| component.name == node.element)
     }
 
+    pub fn set_installed(&mut self, components: Vec<Component>) {
+        self.installed = components;
+    }
+
+    /// The component of the project that a node uses, if it is not one of the view.
+    pub fn installed(&self, node: &Node) -> Option<&Component> {
+        if self.original(node).is_some() {
+            return None;
+        }
+        let mut installed = self.installed.iter();
+        installed.find(|component| component.name == node.element)
+    }
+
+    /// Puts a component of the project in the selected `div`, or in the nearest one that takes it.
+    /// With nothing selected, it goes in the view.
+    pub fn use_installed(&mut self, name: &str) -> Result<(), String> {
+        if self.catalog.component(name).is_some() {
+            return Err(format!("There is already a {name} in this view"));
+        }
+        if !self
+            .installed
+            .iter()
+            .any(|component| component.name == name)
+        {
+            return Err(format!("There is no {name} in the project"));
+        }
+        let selected = self.selected().unwrap_or(&[0]);
+        let mut ends = (1..=selected.len()).rev().map(|end| &selected[..end]);
+        let container = ends.find(|path| self.node(path).is_some_and(Node::takes_more));
+        let container = container.ok_or("All of it is locked")?.to_vec();
+        let to = Destination {
+            index: self.node(&container).map_or(0, |it| it.children().len()),
+            container,
+            place: None,
+        };
+        let node = Node {
+            element: name.to_owned(),
+            ..Node::default()
+        };
+        let is_in = self.insert(Content::Node(Box::new(node)), to);
+        is_in.then_some(()).ok_or(format!("{name} can't go there"))
+    }
+
     /// With all that it takes from the components it is a copy of.
     pub(crate) fn whole(&self, node: &Node) -> Node {
         let mut whole = node.clone();
@@ -124,8 +167,11 @@ impl Document {
 
     /// The component that the selected node is a copy of, and one of its texts, by its position.
     fn text_of_copy(&self, index: usize) -> Option<(&Component, &str)> {
-        let root = self.original(self.selected_node()?)?;
-        let component = self.components().get(root)?;
+        let node = self.selected_node()?;
+        let component = match self.original(node) {
+            Some(root) => self.components().get(root)?,
+            None => self.installed(node)?,
+        };
         Some((component, component.texts().get(index)?))
     }
 

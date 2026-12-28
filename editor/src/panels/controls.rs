@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, Styled, deferred, div, px, rgba,
+    SharedString, Styled, Window, deferred, div, px, rgba,
 };
 use gpui_ve::{Color, Component};
 
@@ -59,16 +59,27 @@ pub(super) fn button(
     name: &'static str,
     act: fn(&mut Editor, &mut Context<Editor>),
     cx: &Context<Editor>,
-) -> impl IntoElement + use<> {
+) -> Div {
+    action(name, cx, move |editor, _, cx| act(editor, cx))
+}
+
+/// The same for what has to know something else to be done.
+pub(super) fn action(
+    name: impl Into<SharedString>,
+    cx: &Context<Editor>,
+    act: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+) -> Div {
+    let name = name.into();
+    let selector = name.to_string();
     control()
-        .debug_selector(move || name.to_owned())
+        .debug_selector(move || selector)
         .items_center()
         .justify_center()
         .cursor_pointer()
         .hover(|style| style.bg(theme::control_on()))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |editor, _, _, cx| act(editor, cx)),
+            cx.listener(move |editor, _, window, cx| act(editor, window, cx)),
         )
         .child(name)
 }
@@ -131,16 +142,18 @@ pub(super) fn options<const N: usize>(
 
 /// A list of options that opens under the one that is chosen.
 pub(super) fn list(
-    id: &'static str,
+    id: &str,
     choices: Vec<Choice>,
     editor: &Editor,
     cx: &Context<Editor>,
 ) -> impl IntoElement + use<> {
+    let id = SharedString::from(id.to_owned());
+    let selector = id.to_string();
     let chosen = choices.iter().find(|choice| choice.is_on);
     let chosen = chosen.map_or("Mixed".into(), |choice| choice.name.clone());
-    let menu = editor.is_open(id).then(|| menu(choices, cx));
+    let menu = editor.is_open(&id).then(|| menu(choices, cx));
     control()
-        .debug_selector(move || id.to_owned())
+        .debug_selector(move || selector)
         .relative()
         .px_2()
         .items_center()
@@ -148,7 +161,7 @@ pub(super) fn list(
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |editor, _, _, cx| editor.toggle(id.into(), cx)),
+            cx.listener(move |editor, _, _, cx| editor.toggle(id.clone(), cx)),
         )
         .child(chosen)
         .child(div().text_color(theme::dim()).child("⌄"))

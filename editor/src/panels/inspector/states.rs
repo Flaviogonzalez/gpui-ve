@@ -1,7 +1,9 @@
 //! The states of the view: which ones there are, and what changes with them.
 
+use std::path::Path;
+
 use gpui::{Context, Div, ParentElement, SharedString, Styled, div, px};
-use gpui_ve::{Content, Field, Node};
+use gpui_ve::{Content, Field, Node, States};
 
 use crate::document::Document;
 use crate::editor::Editor;
@@ -13,8 +15,35 @@ use crate::ui::{row, section};
 /// Where the states of the view come from.
 pub(super) fn source(document: &Document, editor: &Editor, cx: &Context<Editor>) -> Div {
     let states = document.component().states.as_ref();
-    let mut section =
-        section("States").child(row("File").child(field(Property::StatesFile, "", editor, cx)));
+    let mut section = section("States");
+    // The view can say its file from another folder, so only the end is the same.
+    let is_chosen = |file: &str, name: &str| {
+        states.is_some_and(|it| it.name == name && Path::new(file).ends_with(&it.file))
+    };
+    let known = &editor.catalogs().shelf.states;
+    if !known.is_empty() {
+        let is_none = states.is_none();
+        let mut choices = vec![Choice::new("None", is_none, |component, _| {
+            component.states = None;
+            Some(())
+        })];
+        choices.extend(known.iter().map(|(file, name)| {
+            let chosen = States {
+                file: file.clone(),
+                name: name.clone(),
+            };
+            let label = format!("{name}  ·  {}", file.trim_start_matches("src/"));
+            Choice::new(label, is_chosen(file, name), move |component, _| {
+                component.states = Some(chosen.clone());
+                Some(())
+            })
+        }));
+        if !choices.iter().any(Choice::is_on) {
+            choices.insert(0, Choice::new("Another one", true, |_, _| Some(())));
+        }
+        section = section.child(row("Project").child(list("project type", choices, editor, cx)));
+    }
+    section = section.child(row("File").child(field(Property::StatesFile, "", editor, cx)));
     if let Some(states) = states {
         let mut choices: Vec<_> = document
             .state_types()
@@ -142,6 +171,6 @@ fn lacks(node: &Node, state: &str) -> bool {
         })
 }
 
-pub(super) fn hint(text: impl Into<SharedString>) -> Div {
+pub(crate) fn hint(text: impl Into<SharedString>) -> Div {
     div().text_color(theme::dim()).child(text.into())
 }

@@ -3,8 +3,11 @@
 `editor` is a crate that opens a window to change a view: its layers at the left, the view in the middle, drawn by GPUI from its description and without compiling it, and what the selected node says at the right.
 
 ```sh
+cargo run -p gpui-ve-editor -- ../my-app
 cargo run -p gpui-ve-editor -- views/profile.json
 ```
+
+It opens a project or one of its views. With nothing, it asks for the folder of a project.
 
 The file has the view, which is a component with a body as in the [schema](schema.md), or a catalog whose first component is the view and the others are around it in the canvas. It is always saved as a catalog. It is checked first, and if something is wrong the window is not opened.
 
@@ -12,16 +15,35 @@ The file has the view, which is a component with a body as in the [schema](schem
 
 | Path | What it has |
 | --- | --- |
-| `document.rs` | What is being edited: the view, its file, what is selected, undo and redo. It doesn't know how it is shown |
+| `document/` | What is being edited: the view, its file, what is selected, undo and redo. It doesn't know how it is shown |
 | `canvas/` | Draws the document and changes it with the mouse |
-| `panels/` | The bar, the layers and the inspector, which are drawn from the document and keep nothing |
-| `editor/` | The window that puts all together, the keyboard, and saving |
+| `project/` | The package that has the views: what is in it, and what it takes from its catalogs |
+| `panels/` | The bar, the layers, the catalogs and the inspector, which are drawn from the document and keep nothing |
+| `editor/` | The window that puts all together, the keyboard, saving, and what is asked of the project |
 | `property.rs` | Each value that can be written in a field: how it is read and what it writes |
 | `screen.rs` | The sizes a view can be made for |
 | `style.rs` | Calls the style methods of GPUI by their name, and changes the ones of a node |
 | `theme.rs`, `ui.rs` | The colors, and the pieces the panels are built with |
 
 The canvas and the panels don't know each other. All changes go through `Document`, which refuses the ones that leave a view the schema says is wrong, and keeps how it was before to undo them.
+
+## The project
+
+A project is a package of Cargo: a folder with a `Cargo.toml` that has a `[package]`. Of a workspace, one of its packages is opened. A view that is opened by its file has the project of the nearest `Cargo.toml`, and without one it can still be changed.
+
+The views are the JSON files of its `views` folder. The menu at the left of the bar has them, and also makes a new one, whose file is written when it is saved, and opens another project. What is not saved is asked for before leaving a view. In the panel of the screen, "Project" lists the types of `src` that can say the states of the view, without the ones that came from a catalog.
+
+## Catalogs
+
+The "Catalogs" tab has a card for each catalog of the project. A click on one opens the list of its components, with the ones that are already in the project first. The components that are around the view have a card of their own.
+
+- "Add catalog" offers gpui-catalog, or another one: `owner/repo` of GitHub, the address of a git repository, a website, or a folder from the one of the project. It is written in `gpui-registry.toml`. If it can't be read, the file stays as it was. Nothing else is copied yet.
+- "Install", at the end of a component, copies its code to `src` and adds the crates it needs to `Cargo.toml`. The project is not compiled.
+- A click on one that is in the project puts it in the selected `div`, or in the nearest one that takes it.
+
+[gpui-registry](https://github.com/Flaviogonzalez/gpui-registry) does what changes the project, so it has to be installed: `cargo install gpui-registry`. `GPUI_REGISTRY` can say where it is. The catalogs are only asked when the tab is opened, because they can be in another computer.
+
+What a component can receive comes from the [reader](reader.md), which reads the code that is in the project, so a component that was changed there is described as it is now. It is read when the project is opened, and again when `gpui-registry.toml` or its lock change. A view only has the name of the component and what it gives it. Its panel has the texts, the options of a list and the ones that are yes or no, and names the rest. If the code stops having something the view uses, the view can still be opened and changed.
 
 ## The canvas
 
@@ -118,7 +140,7 @@ The padlock of a `div`, in the layers, says whether something else can be put in
 
 ## What it doesn't draw yet
 
-- Components that have no body, such as the ones of a catalog that are only known by their code. The ones that have it are drawn, but what is put in their slots is not.
+- Components of a catalog, which are only known by their code. There is a box with their name, and nothing can be put in them yet.
 - Values of the theme.
 
 What is described but can't be drawn, such as a style method that GPUI doesn't have, is written to the terminal and the rest is drawn.

@@ -1,5 +1,6 @@
 //! The window: the panels around the canvas, and what they ask for.
 
+mod catalogs;
 mod keys;
 mod saving;
 
@@ -13,10 +14,14 @@ use gpui_ve::{Component, Place};
 
 use crate::canvas::{Canvas, Tool, WriteText};
 use crate::document::Document;
-use crate::panels::{inspector, toolbar, tree};
+use crate::panels::{catalog_dialog, inspector, side, toolbar};
+use crate::project::Project;
 use crate::property::Property;
 use crate::theme;
 use keys::Writing;
+
+pub use catalogs::Tab;
+pub(crate) use catalogs::{Busy, Catalogs, DEFAULT, INSTALL};
 
 /// How often the code that has the states is read.
 const REFRESH: Duration = Duration::from_secs(1);
@@ -25,10 +30,13 @@ pub struct Editor {
     document: Entity<Document>,
     canvas: Entity<Canvas>,
     focus: FocusHandle,
+    tab: Tab,
+    project: Option<Project>,
+    catalogs: Catalogs,
     /// Why it could not be saved the last time.
     error: Option<SharedString>,
     /// It is asking what to do with what is not saved.
-    is_closing: bool,
+    is_leaving: bool,
     writing: Option<Writing>,
     /// The list that is open.
     list: Option<SharedString>,
@@ -56,6 +64,7 @@ impl Editor {
             loop {
                 cx.background_executor().timer(REFRESH).await;
                 let refreshed = editor.update(cx, |editor: &mut Self, cx| {
+                    editor.follow_project(cx);
                     editor.document.update(cx, |document, cx| {
                         if document.refresh() {
                             cx.notify();
@@ -76,16 +85,20 @@ impl Editor {
                 .update(cx, |editor, cx| editor.can_close(window, cx))
                 .unwrap_or(true)
         });
-        let editor = Self {
+        let mut editor = Self {
             document,
             canvas,
             focus,
+            tab: Tab::default(),
+            project: None,
+            catalogs: Catalogs::default(),
             error: None,
-            is_closing: false,
+            is_leaving: false,
             writing: None,
             list: None,
             closed: None,
         };
+        editor.find_project(cx);
         editor.show_title(window, cx);
         editor
     }
@@ -139,6 +152,14 @@ impl Editor {
 
     pub(crate) fn use_component(&mut self, cx: &mut Context<Self>) {
         self.update(cx, |document| {
+            document.use_component();
+        });
+    }
+
+    /// Puts a copy of one of the components that are around the view in it.
+    pub(crate) fn use_own(&mut self, root: usize, cx: &mut Context<Self>) {
+        self.update(cx, |document| {
+            document.select(Some(vec![root]));
             document.use_component();
         });
     }
@@ -218,11 +239,11 @@ impl Render for Editor {
                 .text_color(theme::text())
                 .text_size(px(12.))
         };
-        let document = self.document.read(cx);
         let layers = panel().w(px(256.)).border_r_1();
         let properties = panel().w(px(300.)).border_l_1();
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .track_focus(&self.focus)
@@ -239,9 +260,10 @@ impl Render for Editor {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(layers.child(tree(document, &self.document)))
+                    .child(layers.child(side(self, cx)))
                     .child(div().flex_1().min_w_0().child(self.canvas.clone()))
                     .child(properties.child(inspector(self, cx))),
             )
+            .children(catalog_dialog(self, cx))
     }
 }

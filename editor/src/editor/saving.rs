@@ -27,11 +27,29 @@ impl Editor {
 
     pub(super) fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.finish(cx);
-        let is_changed = self.document.read(cx).is_changed();
-        if !is_changed || self.is_closing {
-            return !is_changed;
+        if !self.document.read(cx).is_changed() {
+            return true;
         }
-        self.is_closing = true;
+        self.leave(window, cx, |_, window, _| window.remove_window());
+        false
+    }
+
+    /// Does what leaves this view behind. When it is not saved, the user says what to do first.
+    pub(super) fn leave(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.finish(cx);
+        if self.is_leaving {
+            return;
+        }
+        if !self.document.read(cx).is_changed() {
+            then(self, window, cx);
+            return;
+        }
+        self.is_leaving = true;
         let answer = window.prompt(
             PromptLevel::Warning,
             "Save the changes?",
@@ -41,16 +59,15 @@ impl Editor {
         );
         cx.spawn_in(window, async move |editor, cx| {
             let answer = answer.await;
-            let closed = editor.update_in(cx, |editor, window, cx| {
-                editor.is_closing = false;
+            let left = editor.update_in(cx, |editor, window, cx| {
+                editor.is_leaving = false;
                 if answer == Ok(1) || answer == Ok(0) && editor.save(cx) {
-                    window.remove_window();
+                    then(editor, window, cx);
                 }
             });
             // It only fails if the window is already closed.
-            closed.ok();
+            left.ok();
         })
         .detach();
-        false
     }
 }

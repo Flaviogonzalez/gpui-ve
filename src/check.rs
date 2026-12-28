@@ -28,8 +28,49 @@ impl fmt::Display for Problem {
 impl Catalog {
     /// Everything wrong with the descriptions. Empty when there is nothing.
     pub fn check(&self) -> Vec<Problem> {
+        let known = Known {
+            catalog: self,
+            is_partial: false,
+        };
+        known.check(self.components.len())
+    }
+
+    /// The same when the components can also use others, which are not part of this catalog. One
+    /// that is in neither is not a problem, because where it comes from may not be known yet.
+    pub fn check_with(&self, others: &[Component]) -> Vec<Problem> {
+        let mut all = self.clone();
+        let others = others
+            .iter()
+            .filter(|it| self.component(&it.name).is_none());
+        all.components.extend(others.cloned());
+        let known = Known {
+            catalog: &all,
+            is_partial: true,
+        };
+        known.check(self.components.len())
+    }
+}
+
+/// The components that can be used.
+struct Known<'a> {
+    catalog: &'a Catalog,
+    /// There can be others.
+    is_partial: bool,
+}
+
+impl std::ops::Deref for Known<'_> {
+    type Target = Catalog;
+
+    fn deref(&self) -> &Catalog {
+        self.catalog
+    }
+}
+
+impl Known<'_> {
+    /// Checks the first ones.
+    fn check(&self, count: usize) -> Vec<Problem> {
         let mut problems = Vec::new();
-        for (index, component) in self.components.iter().enumerate() {
+        for (index, component) in self.components[..count].iter().enumerate() {
             let mut report = |message: String| {
                 problems.push(Problem {
                     component: component.name.clone(),
@@ -379,7 +420,7 @@ fn is_state(component: &Component, name: &str) -> bool {
 
 /// `container` is the layout of the `div` it is in.
 fn check_node(
-    catalog: &Catalog,
+    catalog: &Known,
     owner: &Component,
     node: &Node,
     container: Option<&Layout>,
@@ -387,6 +428,7 @@ fn check_node(
 ) {
     let element = &node.element;
     let used = match catalog.component(element) {
+        None if element != "div" && catalog.is_partial => return,
         None if element != "div" => {
             report(format!(
                 "the body uses `{element}`, which is not in the catalog"
@@ -480,7 +522,7 @@ fn check_node(
 }
 
 fn check_content(
-    catalog: &Catalog,
+    catalog: &Known,
     owner: &Component,
     content: &Content,
     container: Option<&Layout>,
@@ -561,7 +603,7 @@ fn check_states(
 
 /// Checks the elements inside of the items of a list. Whether the items fit is not looked at here.
 fn check_items(
-    catalog: &Catalog,
+    catalog: &Known,
     owner: &Component,
     item: &[Property],
     value: &Value,
@@ -601,7 +643,7 @@ fn check_items(
 }
 
 fn check_style(
-    catalog: &Catalog,
+    catalog: &Known,
     node: &Node,
     name: &str,
     value: Option<&StyleValue>,
