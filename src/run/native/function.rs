@@ -70,6 +70,11 @@ impl<'a> Machine<'a> {
             (None, "Empty") => Value::list([]),
             (_, "Some" | "Ok" | "Err" | "Reverse" | "Wrapping") => Value::Native(Rc::new(path)),
             (Some(ty), _) if is_type(ty) && is_type(last) => made(ty, last, Vec::new()),
+            (Some("fmt"), "Error") => {
+                let text = Value::text(std::fmt::Error.to_string());
+                let debug = ("debug".into(), Value::text("Error"));
+                made("Error", "", vec![("text".into(), text), debug])
+            }
             _ if last.starts_with(char::is_lowercase) => Value::Native(Rc::new(path)),
             _ => Value::Unknown,
         }
@@ -99,6 +104,9 @@ impl<'a> Machine<'a> {
         let places = given.clone();
         // Without the first ones, so that nothing is counted twice.
         given = given.iter().map(Value::read).collect();
+        if let Some(value) = self.any_function(of_name, last, &places, generic)? {
+            return Ok(value);
+        }
         if let Some(value) = self.task_function(before, of_name, last, &places)? {
             return Ok(value);
         }
@@ -148,15 +156,6 @@ impl<'a> Machine<'a> {
             }
             // An array says that it is a `Vec`.
             (None, "vec", [Value::List(list)]) => Value::list(list.all()),
-            // The crate is not known here by its name.
-            (_, "type_name", []) if self.is_own(&generic.name) => {
-                Value::text(generic.name.join("::"))
-            }
-            (_, "type_name", []) => match generic.foreign() {
-                Some(name) if number::widened(&Value::int(0), name).is_some() => Value::text(name),
-                Some(name @ ("bool" | "char" | "str")) => Value::text(name),
-                _ => Value::Unknown,
-            },
             (_, "panic", _) => return Err(Exit::Stop("it panics".into())),
             (None, "print", _) => Value::Unit,
             (_, "drop" | "forget" | "sleep" | "yield_now" | "spin_loop", _) => Value::Unit,
@@ -226,21 +225,64 @@ impl<'a> Machine<'a> {
                 let char = char.and_then(|(it, base)| char::from_digit(it as u32, base as u32));
                 Value::option(char.map(Value::Char))
             }
-            (Some("String" | "str"), "from_utf8" | "from_utf8_lossy", [bytes]) => {
-                let bytes = self.values(bytes)?.unwrap_or_default();
+            (Some("String" | "str"), "from_utf8" | "from_utf8_lossy", [given]) => {
+                let bytes = self.values(given)?.unwrap_or_default();
                 let Some(bytes) = super::bytes(&bytes) else {
                     return Ok(Value::Unknown);
                 };
+                let is_own = before == Some("String");
                 match String::from_utf8(bytes) {
-                    Ok(text) if last == "from_utf8" => Value::good(Value::text(text)),
-                    Ok(text) => Value::text(text),
+                    Ok(text) if last == "from_utf8" => Value::good(match is_own {
+                        true => Value::text(text),
+                        false => Value::str(text),
+                    }),
+                    Ok(text) => made("Cow", "Borrowed", vec![("0".into(), Value::str(text))]),
                     Err(error) if last == "from_utf8" => {
-                        Value::error(fault("Utf8Error", "", &error.to_string()))
+                        let short = error.utf8_error().error_len();
+                        let short = short.map(|it| Value::Integer(it as i128, Whole::U8));
+                        let at = Value::size(error.utf8_error().valid_up_to());
+                        let mut fields = vec![
+                            ("text".to_owned(), Value::text(error.to_string())),
+                            ("valid_up_to".to_owned(), at),
+                            ("error_len".to_owned(), Value::option(short)),
+                        ];
+                        if is_own {
+                            fields.push(("bytes".to_owned(), given.clone()));
+                        }
+                        let ty = if is_own { "FromUtf8Error" } else { "Utf8Error" };
+                        Value::error(made(ty, "", fields))
                     }
                     Err(error) => {
-                        Value::text(String::from_utf8_lossy(error.as_bytes()).into_owned())
+                        let text = String::from_utf8_lossy(error.as_bytes()).into_owned();
+                        made("Cow", "Owned", vec![("0".into(), Value::text(text))])
                     }
                 }
+            }
+            (Some("String"), "from_utf16" | "from_utf16_lossy", [units]) => {
+                let units = self.values(units)?.unwrap_or_default();
+                let units = units.iter().map(|it| it.whole()?.try_into().ok());
+                let Some(units) = units.collect::<Option<Vec<u16>>>() else {
+                    return Ok(Value::Unknown);
+                };
+                match String::from_utf16(&units) {
+                    _ if last != "from_utf16" => Value::text(String::from_utf16_lossy(&units)),
+                    Ok(text) => Value::good(Value::text(text)),
+                    Err(error) => Value::error(fault("FromUtf16Error", "", &error.to_string())),
+                }
+            }
+            (Some("char"), "decode_utf16", [units]) => {
+                let units = self.values(units)?.unwrap_or_default();
+                let units = units.iter().map(|it| it.whole()?.try_into().ok());
+                let units: Vec<u16> = units.map(|it| it.unwrap_or(0xfffd)).collect();
+                Value::items(char::decode_utf16(units).map(|it| match it {
+                    Ok(it) => Value::good(Value::Char(it)),
+                    Err(error) => {
+                        let unit = Value::Integer(error.unpaired_surrogate().into(), Whole::U16);
+                        let text = Value::text(error.to_string());
+                        let fields = vec![("text".into(), text), ("code".into(), unit)];
+                        Value::error(made("DecodeUtf16Error", "", fields))
+                    }
+                }))
             }
             (Some("Box" | "Pin" | "NonNull"), "new" | "pin" | "from" | "leak", [value]) => {
                 value.clone()

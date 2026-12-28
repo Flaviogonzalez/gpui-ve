@@ -5,6 +5,7 @@ use syn::{Expr, GenericArgument, PathArguments, Type, visit::Visit};
 
 use super::{
     index::{bare, path_of},
+    native::TRY,
     ty::{ARRAY, SLICE, TUPLE, Ty},
     value::Function,
 };
@@ -52,7 +53,8 @@ pub fn tell(written: &Type, ty: &Ty, open: &[String], all: &mut Vec<(String, Ty)
             let PathArguments::AngleBracketed(given) = &last.arguments else {
                 return;
             };
-            if ty.name.last().is_none_or(|name| last.ident != name) {
+            let is_try = ty.is(TRY) && (last.ident == "Option" || last.ident == "Result");
+            if !is_try && ty.name.last().is_none_or(|name| last.ident != name) {
                 return;
             }
             let given = given.args.iter();

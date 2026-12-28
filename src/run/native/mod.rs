@@ -3,6 +3,7 @@
 //! Nothing here is of a catalog. A theme, for example, is only something that the code keeps in a
 //! global, which is of GPUI.
 
+mod any;
 mod format;
 mod function;
 mod gpui;
@@ -184,6 +185,9 @@ pub fn is_of_all(name: &str) -> bool {
 
 /// Whether it changes what it is called on, when that is not shared between who has it.
 pub fn changes(value: &Value, name: &str) -> bool {
+    if name == "downcast_mut" {
+        return true;
+    }
     match value {
         Value::Option(_) | Value::Good(_) | Value::Error(_) => matches!(
             name,
@@ -301,7 +305,11 @@ fn types(value: &Value) -> Vec<Name> {
     let foreign: &[&str] = match value {
         Value::Context => &["App", "Window", "Context"],
         Value::Entity(_) => &["Entity"],
-        Value::Text(_) => &["SharedString", "str", "String"],
+        Value::Text(it) => match it.ty {
+            "str" => &["str", "SharedString", "String"],
+            "String" => &["String", "str", "SharedString"],
+            _ => &["SharedString", "str", "String"],
+        },
         Value::Char(_) => &["char"],
         Value::Bool(_) => &["bool"],
         Value::Length(_) => &["Pixels", "Rems", "Length"],
@@ -355,6 +363,9 @@ impl<'a> Machine<'a> {
 
     /// Whether a value has a trait that is not of the code.
     fn has(&self, value: &Value<'a>, of: &str) -> bool {
+        if matches!(of, "Any" | "Send" | "Sync" | "Sized" | "Unpin") {
+            return true;
+        }
         match value {
             Value::Element(_) => !matches!(of, "Render" | "RenderOnce" | "Global"),
             Value::Style(_) => of == "Styled",
@@ -486,6 +497,9 @@ impl<'a> Machine<'a> {
         if let Some(value) = self.own_method(&read, name, &given)? {
             return Ok(value);
         }
+        if let Some(value) = self.dyn_method(&receiver, &read, name, &given, turbofish, want) {
+            return Ok(value);
+        }
         if let Some(value) = self.task_method(&receiver, &read, name, &given)? {
             return Ok(value);
         }
@@ -582,15 +596,6 @@ impl<'a> Machine<'a> {
         turbofish: &Ty,
         want: &Ty,
     ) -> Result<'a> {
-        if let "is" | "downcast_ref" | "downcast_mut" | "downcast" = name {
-            let is_it = self.is_of(read, turbofish) == Some(true);
-            return Ok(match name {
-                "is" => Value::Bool(is_it),
-                "downcast" if is_it => Value::good(read.clone()),
-                "downcast" => Value::error(read.clone()),
-                _ => Value::option(is_it.then(|| read.clone())),
-            });
-        }
         let found = match read {
             Value::Counted(inside) => match (name, &given[..]) {
                 ("clone", []) => return Ok(read.clone()),
@@ -665,6 +670,25 @@ impl<'a> Machine<'a> {
                     let is_it = name.starts_with(&it.name.to_lowercase());
                     let value = it.fields.first().map(|it| it.1.clone());
                     Some(Value::option(value.filter(|_| is_it)))
+                }
+                (Some("FromUtf8Error"), "into_bytes" | "as_bytes") => it
+                    .fields
+                    .iter()
+                    .find(|it| it.0 == "bytes")
+                    .map(|it| it.1.clone()),
+                (Some("FromUtf8Error"), "utf8_error") => {
+                    Some(made("Utf8Error", "", it.fields[..3].to_vec()))
+                }
+                (Some(_), "valid_up_to" | "error_len" | "unpaired_surrogate") => {
+                    let name = if name == "unpaired_surrogate" {
+                        "code"
+                    } else {
+                        name
+                    };
+                    it.fields
+                        .iter()
+                        .find(|it| it.0 == name)
+                        .map(|it| it.1.clone())
                 }
                 (Some(ty), "kind") if ty.starts_with("Parse") => {
                     Some(made("IntErrorKind", &it.name, Vec::new()))
@@ -799,10 +823,17 @@ impl<'a> Machine<'a> {
         }
         let is_whole_iter = matches!(this, Value::Iter(_));
         Ok(match (name, given) {
+            ("to_owned", []) if matches!(this, Value::Text(_)) => Some(Value::text(text_of(this))),
             ("clone" | "to_owned", []) => Some(self.cloned(this)),
+            // An error that doesn't come from another one.
+            ("source", []) => match this {
+                Value::Text(_) => Some(Value::Option(None)),
+                Value::Variant(it) if it.ty.foreign().is_some() => Some(Value::Option(None)),
+                _ => None,
+            },
             ("into", []) => Some(self.convert(this.clone(), want)?),
             ("try_into", []) => Some(self.tried(this.clone(), want.arg(0))?),
-            ("to_string", []) if !is_whole_iter => {
+            ("to_string", []) => {
                 let text = self.shown(this, &Default::default())?;
                 Some(text.map_or(Value::Unknown, Value::text))
             }
@@ -925,7 +956,11 @@ impl<'a> Machine<'a> {
                 _ => value,
             },
             "String" | "SharedString" | "str" | "OsString" => match open {
-                Value::Text(_) => open,
+                Value::Text(it) => match name {
+                    "SharedString" => Value::text_as(it.text, "SharedString"),
+                    "str" => Value::str(it.text),
+                    _ => Value::text(it.text),
+                },
                 Value::Char(char) => Value::text(char.to_string()),
                 _ => value,
             },

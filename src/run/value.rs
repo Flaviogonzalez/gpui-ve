@@ -25,6 +25,27 @@ pub fn shared<T>(value: T) -> Shared<T> {
     Rc::new(RefCell::new(value))
 }
 
+/// The letters of a `&str`, a `String` or a `SharedString`. Only who asks for the type can tell.
+#[derive(Clone)]
+pub struct Text {
+    pub text: Rc<str>,
+    pub ty: &'static str,
+}
+
+impl std::ops::Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
 #[derive(Clone)]
 pub enum Value<'a> {
     /// It is only known when the program runs, or nothing here says how to get it.
@@ -35,7 +56,7 @@ pub enum Value<'a> {
     Bool(bool),
     Integer(i128, Whole),
     Number(f64, Float),
-    Text(Rc<str>),
+    Text(Text),
     Char(char),
     Length(Length),
     Color(Hsla),
@@ -676,8 +697,21 @@ impl<'a> Value<'a> {
         Self::Number(value, Float::Any)
     }
 
+    /// A `String`.
     pub fn text(text: impl Into<Rc<str>>) -> Self {
-        Self::Text(text.into())
+        Self::text_as(text, "String")
+    }
+
+    /// A `&str`.
+    pub fn str(text: impl Into<Rc<str>>) -> Self {
+        Self::text_as(text, "str")
+    }
+
+    pub fn text_as(text: impl Into<Rc<str>>, ty: &'static str) -> Self {
+        Self::Text(Text {
+            text: text.into(),
+            ty,
+        })
     }
 
     pub fn known(value: Option<bool>) -> Self {
@@ -927,7 +961,7 @@ impl<'a> Value<'a> {
         };
         match (self, other) {
             (Self::Unit, Self::Unit) => true,
-            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => **a == **b,
             (Self::Char(a), Self::Char(b)) => a == b,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Integer(a, _), Self::Integer(b, _)) => a == b,

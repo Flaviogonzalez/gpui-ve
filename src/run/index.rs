@@ -24,6 +24,8 @@ pub struct Index<'a> {
     values: BTreeMap<(String, String), Constant<'a>>,
     /// The traits that are for everything that has some others.
     blanket: BTreeMap<String, Vec<BTreeSet<String>>>,
+    /// What those say of each method, with what they ask for.
+    widely: BTreeMap<String, Vec<(BTreeSet<String>, Function<'a>)>>,
     /// Whether something of the code depends on who has each thing and until when.
     pub counts: bool,
 }
@@ -62,6 +64,7 @@ impl<'a> Index<'a> {
             traits: BTreeMap::new(),
             values: BTreeMap::new(),
             blanket: BTreeMap::new(),
+            widely: BTreeMap::new(),
             counts: false,
         };
         let mut counts = Counts(false);
@@ -134,6 +137,24 @@ impl<'a> Index<'a> {
             let is_it = |it: &&syn::TypeParam| it.ident == *generic;
             if let Some(generic) = block.generics.type_params().find(is_it) {
                 let bounds = bounds(generic, &block.generics);
+                for item in &block.items {
+                    if let ImplItem::Fn(function) = item
+                        && is_here(&function.attrs)
+                    {
+                        let name = function.sig.ident.to_string();
+                        let function = Function {
+                            module,
+                            this: None,
+                            of: Some(of.clone()),
+                            block: Some(block),
+                            sig: &function.sig,
+                            body: &function.block,
+                            generics: Default::default(),
+                        };
+                        let all = self.widely.entry(name).or_default();
+                        all.push((bounds.clone(), function));
+                    }
+                }
                 self.blanket.entry(of.clone()).or_default().push(bounds);
                 return;
             }
@@ -204,12 +225,17 @@ impl<'a> Index<'a> {
         types: &[Name],
         has: impl Fn(&str) -> bool,
     ) -> Option<&Function<'a>> {
+        let is_said = |of: &str| {
+            let mut types = types.iter().filter_map(|ty| self.types.get(ty));
+            types.any(|ty| ty.has.contains(of))
+        };
+        let mut widely = self.widely.get(name).into_iter().flatten();
+        let widely = widely.find(|it| it.0.iter().all(|it| has(it) || is_said(it)));
+        if let Some((_, function)) = widely {
+            return Some(function);
+        }
         self.traits.get(name)?.iter().find(|function| {
             let of = function.of.as_deref().unwrap_or_default();
-            let is_said = |of: &str| {
-                let mut types = types.iter().filter_map(|ty| self.types.get(ty));
-                types.any(|ty| ty.has.contains(of))
-            };
             let mut blanket = self.blanket.get(of).into_iter().flatten();
             is_said(of) || blanket.any(|it| it.iter().all(|it| has(it) || is_said(it)))
         })

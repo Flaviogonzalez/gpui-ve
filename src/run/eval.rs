@@ -1249,7 +1249,7 @@ pub fn literal<'a>(literal: &Lit, want: &Ty) -> Value<'a> {
         None => Value::Unknown,
     };
     match literal {
-        Lit::Str(it) => Value::text(it.value()),
+        Lit::Str(it) => Value::str(it.value()),
         Lit::ByteStr(it) => {
             let bytes = it.value().into_iter();
             let bytes = bytes.map(|it| Value::Integer(it.into(), Whole::U8));

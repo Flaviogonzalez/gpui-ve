@@ -52,7 +52,22 @@ pub fn char_method<'a>(char: char, name: &str, given: &[Value<'a>]) -> Option<Va
                 "to_lowercase" => Value::items(char.to_lowercase().map(Value::Char)),
                 "to_ascii_uppercase" => Value::Char(char.to_ascii_uppercase()),
                 "to_ascii_lowercase" => Value::Char(char.to_ascii_lowercase()),
-                "encode_utf8" => Value::text(char.to_string()),
+                "encode_utf8" => {
+                    let mut room = [0; 4];
+                    let text = char.encode_utf8(&mut room);
+                    if let Value::List(to) = given.first()? {
+                        for (index, byte) in bytes(text).enumerate() {
+                            to.put(index, byte);
+                        }
+                    }
+                    Value::str(&*text)
+                }
+                "encode_utf16" => {
+                    let mut room = [0; 2];
+                    let units = char.encode_utf16(&mut room).iter();
+                    let units = units.map(|it| Value::Integer((*it).into(), Whole::U16));
+                    Value::list(units)
+                }
                 "escape_default" => Value::items(char.escape_default().map(Value::Char)),
                 "escape_debug" => Value::items(char.escape_debug().map(Value::Char)),
                 "escape_unicode" => Value::items(char.escape_unicode().map(Value::Char)),
@@ -92,18 +107,19 @@ impl<'a> Machine<'a> {
         given: &[Value<'a>],
         want: &Ty,
     ) -> Result<'a, Option<Value<'a>>> {
-        let list = |texts: Vec<&str>| Value::items(texts.into_iter().map(Value::text));
+        let list = |texts: Vec<&str>| Value::items(texts.into_iter().map(Value::str));
         let chars = || Value::items(text.chars().map(Value::Char));
         Ok(Some(match (name, given) {
             ("len", []) => Value::size(text.len()),
             ("is_empty", []) => Value::Bool(text.is_empty()),
             (
-                "as_str" | "to_string" | "into_string" | "into_boxed_str" | "as_mut_str"
-                | "to_string_lossy" | "into_owned" | "display" | "as_os_str",
+                "to_string" | "into_string" | "into_boxed_str" | "to_string_lossy" | "into_owned"
+                | "display",
                 [],
             ) => Value::text(text),
+            ("as_str" | "as_mut_str" | "as_os_str", []) => Value::str(text),
             // The part of a path.
-            ("to_str", []) => Value::some(Value::text(text)),
+            ("to_str", []) => Value::some(Value::str(text)),
             ("as_bytes" | "into_bytes" | "to_vec", []) => Value::list(bytes(text)),
             ("bytes", []) => Value::items(bytes(text)),
             ("chars", []) => chars(),
@@ -113,10 +129,10 @@ impl<'a> Machine<'a> {
                     all.map(|(at, char)| Value::tuple([Value::size(at), Value::Char(char)])),
                 )
             }
-            ("trim", []) => Value::text(text.trim()),
-            ("trim_start", []) => Value::text(text.trim_start()),
-            ("trim_end", []) => Value::text(text.trim_end()),
-            ("trim_ascii", []) => Value::text(text.trim_ascii()),
+            ("trim", []) => Value::str(text.trim()),
+            ("trim_start", []) => Value::str(text.trim_start()),
+            ("trim_end", []) => Value::str(text.trim_end()),
+            ("trim_ascii", []) => Value::str(text.trim_ascii()),
             ("to_uppercase", []) => Value::text(text.to_uppercase()),
             ("to_lowercase", []) => Value::text(text.to_lowercase()),
             ("to_ascii_uppercase", []) => Value::text(text.to_ascii_uppercase()),
@@ -125,8 +141,13 @@ impl<'a> Machine<'a> {
             ("eq_ignore_ascii_case", [other]) => {
                 Value::Bool(text.eq_ignore_ascii_case(&super::text_of(other)))
             }
-            ("escape_debug", []) => Value::text(text.escape_debug().to_string()),
-            ("escape_default", []) => Value::text(text.escape_default().to_string()),
+            ("escape_debug", []) => Value::items(text.escape_debug().map(Value::Char)),
+            ("escape_default", []) => Value::items(text.escape_default().map(Value::Char)),
+            ("escape_unicode", []) => Value::items(text.escape_unicode().map(Value::Char)),
+            ("encode_utf16", []) => {
+                let units = text.encode_utf16();
+                Value::items(units.map(|it| Value::Integer(it.into(), Whole::U16)))
+            }
             ("lines", []) => list(text.lines().collect()),
             ("split_whitespace" | "split_ascii_whitespace", []) => {
                 list(text.split_whitespace().collect())
@@ -143,12 +164,18 @@ impl<'a> Machine<'a> {
                 };
                 let bounds = bounds(&range, text.len());
                 let part = bounds.and_then(|(start, end)| text.get(start..end));
-                Value::option(part.map(Value::text))
+                Value::option(part.map(Value::str))
             }
             ("split_at", [at]) => match at.count().and_then(|at| text.split_at_checked(at)) {
-                Some((one, other)) => Value::tuple([Value::text(one), Value::text(other)]),
+                Some((one, other)) => Value::tuple([Value::str(one), Value::str(other)]),
                 None => return Err(Exit::Stop("it goes out of a text".into())),
             },
+            ("split_at_checked", [at]) => {
+                let parts = at.count().and_then(|at| text.split_at_checked(at));
+                Value::option(
+                    parts.map(|(one, other)| Value::tuple([Value::str(one), Value::str(other)])),
+                )
+            }
             ("concat", []) => Value::text(text),
             ("strip_prefix" | "trim_start_matches" | "starts_with", [what]) => {
                 let mut end = 0;
@@ -162,10 +189,10 @@ impl<'a> Machine<'a> {
                 match name {
                     "starts_with" => Value::Bool(is_there || is_nothing(what)),
                     "strip_prefix" if is_there || is_nothing(what) => {
-                        Value::some(Value::text(&text[end..]))
+                        Value::some(Value::str(&text[end..]))
                     }
                     "strip_prefix" => Value::Option(None),
-                    _ => Value::text(&text[end..]),
+                    _ => Value::str(&text[end..]),
                 }
             }
             ("strip_suffix" | "trim_end_matches" | "ends_with", [what]) => {
@@ -192,10 +219,10 @@ impl<'a> Machine<'a> {
                 match name {
                     "ends_with" => Value::Bool(is_there || is_nothing(what)),
                     "strip_suffix" if is_there || is_nothing(what) => {
-                        Value::some(Value::text(&text[..start]))
+                        Value::some(Value::str(&text[..start]))
                     }
                     "strip_suffix" => Value::Option(None),
-                    _ => Value::text(&text[..start]),
+                    _ => Value::str(&text[..start]),
                 }
             }
             ("trim_matches", [what]) => {
@@ -218,14 +245,22 @@ impl<'a> Machine<'a> {
                 let found = self.matches(text, what)?;
                 Value::option(found.last().map(|it| Value::size(it.0)))
             }
-            ("matches", [what]) => {
-                let found = self.matches(text, what)?.into_iter();
-                Value::items(found.map(|(start, end)| Value::text(&text[start..end])))
+            ("matches" | "rmatches", [what]) => {
+                let mut found = self.matches(text, what)?;
+                if name.starts_with('r') {
+                    found.reverse();
+                }
+                let found = found.into_iter();
+                Value::items(found.map(|(start, end)| Value::str(&text[start..end])))
             }
-            ("match_indices", [what]) => {
-                let found = self.matches(text, what)?.into_iter();
+            ("match_indices" | "rmatch_indices", [what]) => {
+                let mut found = self.matches(text, what)?;
+                if name.starts_with('r') {
+                    found.reverse();
+                }
+                let found = found.into_iter();
                 Value::items(found.map(|(start, end)| {
-                    Value::tuple([Value::size(start), Value::text(&text[start..end])])
+                    Value::tuple([Value::size(start), Value::str(&text[start..end])])
                 }))
             }
             ("split_once" | "rsplit_once", [what]) => {
@@ -236,7 +271,7 @@ impl<'a> Machine<'a> {
                     found.last()
                 };
                 Value::option(found.map(|(start, end)| {
-                    Value::tuple([Value::text(&text[..*start]), Value::text(&text[*end..])])
+                    Value::tuple([Value::str(&text[..*start]), Value::str(&text[*end..])])
                 }))
             }
             (
