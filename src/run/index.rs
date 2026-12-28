@@ -8,7 +8,11 @@ use std::{
 
 use syn::{Expr, ImplItem, Item, ItemStruct, TraitItem, Type};
 
-use super::{plain::is_here, value::Function};
+use super::{
+    plain::is_here,
+    ty::{ARRAY, SLICE, TUPLE, Ty},
+    value::Function,
+};
 use crate::read::source::{Name, Source, segments};
 
 pub struct Index<'a> {
@@ -17,15 +21,27 @@ pub struct Index<'a> {
     /// The methods that the traits of the code write themselves.
     traits: BTreeMap<String, Vec<Function<'a>>>,
     /// And their constants, by the trait and their name.
-    values: BTreeMap<(String, String), (&'a Name, &'a Expr)>,
+    values: BTreeMap<(String, String), Constant<'a>>,
     /// The traits that are for everything that has some others.
     blanket: BTreeMap<String, Vec<BTreeSet<String>>>,
+}
+
+/// Where it is, its type and what it is worth.
+#[derive(Clone, Copy)]
+pub struct Constant<'a> {
+    pub module: &'a Name,
+    /// The type it is of, which is its `Self`.
+    pub of: Option<&'a Type>,
+    pub ty: &'a Type,
+    pub value: &'a Expr,
 }
 
 #[derive(Default)]
 struct Methods<'a> {
     functions: BTreeMap<String, Vec<Function<'a>>>,
-    constants: BTreeMap<String, (&'a Name, &'a Expr)>,
+    constants: BTreeMap<String, Constant<'a>>,
+    /// The types that its traits ask for, such as the `Item` of an `Iterator`.
+    types: BTreeMap<String, (&'a Name, &'a Type)>,
     /// The traits it has.
     has: BTreeSet<String>,
 }
@@ -49,7 +65,16 @@ impl<'a> Index<'a> {
                                 && let Some((_, value)) = &constant.default
                             {
                                 let name = (item.ident.to_string(), constant.ident.to_string());
-                                index.values.insert(name, (module, value));
+                                let ty = &constant.ty;
+                                index.values.insert(
+                                    name,
+                                    Constant {
+                                        module,
+                                        of: None,
+                                        ty,
+                                        value,
+                                    },
+                                );
                             }
                             let TraitItem::Fn(method) = method else {
                                 continue;
@@ -62,8 +87,9 @@ impl<'a> Index<'a> {
                                 module,
                                 this: None,
                                 of: Some(item.ident.to_string()),
+                                block: None,
                                 sig: &method.sig,
-                                block,
+                                body: block,
                                 generics: Default::default(),
                             });
                         }
@@ -76,15 +102,21 @@ impl<'a> Index<'a> {
     }
 
     fn add(&mut self, module: &'a Name, block: &'a syn::ItemImpl) {
-        let Some(ty) = path_of(&block.self_ty) else {
-            return;
+        let path = path_of(&block.self_ty);
+        let name = match (path, bare(&block.self_ty)) {
+            (Some(ty), _) => {
+                let name = self.name(module, &segments(ty));
+                // A type of another crate goes by its name.
+                name.unwrap_or_else(|| segments(ty).split_off(ty.segments.len() - 1))
+            }
+            (None, Type::Slice(_)) => vec![SLICE.to_owned()],
+            (None, Type::Array(_)) => vec![ARRAY.to_owned()],
+            (None, Type::Tuple(_)) => vec![TUPLE.to_owned()],
+            _ => return,
         };
-        let name = self.name(module, &segments(ty));
-        // A type of another crate goes by its name.
-        let name = name.unwrap_or_else(|| segments(ty).split_off(ty.segments.len() - 1));
         let of = block.trait_.as_ref();
         let of = of.and_then(|(_, path, _)| segments(path).pop());
-        if let (Some(of), Some(generic)) = (&of, ty.get_ident()) {
+        if let (Some(of), Some(generic)) = (&of, path.and_then(syn::Path::get_ident)) {
             let is_it = |it: &&syn::TypeParam| it.ident == *generic;
             if let Some(generic) = block.generics.type_params().find(is_it) {
                 let bounds = bounds(generic, &block.generics);
@@ -92,7 +124,10 @@ impl<'a> Index<'a> {
                 return;
             }
         }
-        let this = Rc::new(name.clone());
+        let this = Rc::new(Ty {
+            name: name.clone(),
+            args: Vec::new(),
+        });
         let methods = self.types.entry(name).or_default();
         methods.has.extend(of.clone());
         for item in &block.items {
@@ -104,14 +139,27 @@ impl<'a> Index<'a> {
                         module,
                         this: Some(this.clone()),
                         of: of.clone(),
+                        block: Some(block),
                         sig: &function.sig,
-                        block: &function.block,
+                        body: &function.block,
                         generics: Default::default(),
                     });
                 }
                 ImplItem::Const(item) => {
                     let name = item.ident.to_string();
-                    methods.constants.insert(name, (module, &item.expr));
+                    let (ty, value) = (&item.ty, &item.expr);
+                    let of = Some(&*block.self_ty);
+                    let constant = Constant {
+                        module,
+                        of,
+                        ty,
+                        value,
+                    };
+                    methods.constants.insert(name, constant);
+                }
+                ImplItem::Type(item) => {
+                    let name = item.ident.to_string();
+                    methods.types.insert(name, (module, &item.ty));
                 }
                 _ => {}
             }
@@ -151,11 +199,43 @@ impl<'a> Index<'a> {
         })
     }
 
-    pub fn constant(&self, ty: &Name, name: &str) -> Option<(&'a Name, &'a Expr)> {
+    pub fn constant(&self, ty: &Name, name: &str) -> Option<Constant<'a>> {
         let methods = self.types.get(ty)?;
         methods.constants.get(name).copied().or_else(|| {
             let mut has = methods.has.iter();
             has.find_map(|of| self.values.get(&(of.clone(), name.to_owned())).copied())
+        })
+    }
+
+    pub fn ty(&self, of: &Name, name: &str) -> Option<(&'a Name, &'a Type)> {
+        self.types.get(of)?.types.get(name).copied()
+    }
+
+    /// Whether a type has a trait, by its name.
+    pub fn has(&self, ty: &Name, of: &str) -> bool {
+        self.types.get(ty).is_some_and(|it| it.has.contains(of))
+            || matches!(
+                of,
+                "Copy" | "PartialEq" | "PartialOrd" | "Ord" | "Default" | "Debug"
+            ) && self.derives(ty, of)
+    }
+
+    fn derives(&self, ty: &Name, of: &str) -> bool {
+        let attributes = match (self.structure(ty), self.source.enumeration(ty)) {
+            (Some(item), _) => &item.attrs,
+            (_, Some(item)) => &item.attrs,
+            _ => return false,
+        };
+        attributes.iter().any(|it| {
+            let mut found = false;
+            if it.path().is_ident("derive") {
+                it.parse_nested_meta(|meta| {
+                    found |= segments(&meta.path).last().is_some_and(|it| it == of);
+                    Ok(())
+                })
+                .ok();
+            }
+            found
         })
     }
 
@@ -183,6 +263,18 @@ fn bounds(generic: &syn::TypeParam, all: &syn::Generics) -> BTreeSet<String> {
         _ => None,
     });
     bounds.filter(|it| it != "Sized" && it != "Clone").collect()
+}
+
+/// Without the references around it.
+pub fn bare(mut ty: &Type) -> &Type {
+    loop {
+        ty = match ty {
+            Type::Reference(it) => &it.elem,
+            Type::Group(it) => &it.elem,
+            Type::Paren(it) => &it.elem,
+            _ => return ty,
+        };
+    }
 }
 
 pub fn path_of(ty: &Type) -> Option<&syn::Path> {

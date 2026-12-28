@@ -1,0 +1,1394 @@
+//! What a name leads to, how a function is called, and what a value is once its type is known.
+
+use std::rc::Rc;
+
+use syn::{Expr, FnArg, Item, PathArguments, ReturnType, Type};
+
+use super::{
+    eval::{Exit, Machine, Result, bare, is_place, member},
+    index::{Constant, bare as bare_type, path_of},
+    native,
+    ty::{ANY, ARRAY, CALL, EACH, Float, SLICE, TUPLE, Ty, Whole},
+    value::{At, Fields, Function, Generics, Kind, Shared, Value, Values, Variant, shared},
+};
+use crate::read::source::{Name, segments};
+
+const DEEPEST: usize = 250;
+
+/// What a path that is not a local name leads to.
+pub enum Target<'a> {
+    Function(Function<'a>),
+    Constant(Constant<'a>),
+    /// A variant, or a `struct`.
+    Maker(Ty, Option<String>),
+    /// The default value of a type.
+    Default(Ty),
+    Native(Vec<String>),
+}
+
+impl<'a> Machine<'a> {
+    pub fn target(&self, path: &[String], at: &At<'a>) -> Target<'a> {
+        let native = || Target::Native(self.index.source.foreign(at.module, path));
+        let Some((last, before)) = path.split_last() else {
+            return native();
+        };
+        let this = at.this.as_deref();
+        if before.is_empty() {
+            if last == "Self" {
+                return this.map_or_else(native, |this| Target::Maker(this.clone(), None));
+            }
+            if let Some(mut name) = self.index.source.variant(at.module, last) {
+                let variant = name.pop();
+                let args = Vec::new();
+                return Target::Maker(Ty { name, args }, variant);
+            }
+        } else if let [name] = before
+            && let Some(ty) = at.generic(name).or(this.filter(|_| name == "Self"))
+        {
+            let native = || Target::Native([ty.name.clone(), vec![last.clone()]].concat());
+            return self.associated(ty, last).unwrap_or_else(native);
+        }
+        if let Some(name) = self.index.source.resolve(at.module, path)
+            && name.last() == Some(last)
+        {
+            let (_, home) = name.split_last().expect("it has at least the name");
+            let home = self.index.source.modules.get_key_value(home);
+            let mut items = home.iter().flat_map(|(home, content)| {
+                let items = content.items.iter();
+                items.map(move |item| (*home, item))
+            });
+            let constant = |module, ty, value| {
+                Target::Constant(Constant {
+                    module,
+                    of: None,
+                    ty,
+                    value,
+                })
+            };
+            let found = items.find_map(|(home, item)| match item {
+                Item::Fn(it) if it.sig.ident == last => Some(Target::Function(Function {
+                    module: home,
+                    this: None,
+                    of: None,
+                    block: None,
+                    sig: &it.sig,
+                    body: &it.block,
+                    generics: Generics::default(),
+                })),
+                Item::Const(it) if it.ident == last => Some(constant(home, &it.ty, &it.expr)),
+                Item::Static(it) if it.ident == last => Some(constant(home, &it.ty, &it.expr)),
+                Item::Struct(it) if it.ident == last => {
+                    let ty = Ty {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    };
+                    Some(Target::Maker(ty, None))
+                }
+                _ => None,
+            });
+            if let Some(found) = found {
+                return found;
+            }
+        }
+        if !before.is_empty()
+            && let Some(name) = self.index.name(at.module, before)
+        {
+            let ty = Ty {
+                name,
+                args: Vec::new(),
+            };
+            // `Trait::method(value)`, where the value says the type.
+            if let Some(found) = self.associated(&ty, last) {
+                return found;
+            }
+        }
+        native()
+    }
+
+    /// Something of a type, by its name.
+    fn associated(&self, ty: &Ty, name: &str) -> Option<Target<'a>> {
+        if let Some(item) = self.index.source.enumeration(&ty.name)
+            && item.variants.iter().any(|variant| variant.ident == name)
+        {
+            return Some(Target::Maker(ty.clone(), Some(name.to_owned())));
+        }
+        let with_args = |function: &Function<'a>| {
+            let mut function = function.clone();
+            if !ty.args.is_empty() || function.this.is_none() {
+                function.this = Some(Rc::new(ty.clone()));
+            }
+            Target::Function(function)
+        };
+        if let Some(function) = self.index.functions(&ty.name, name).first() {
+            return Some(with_args(function));
+        }
+        if let Some(constant) = self.index.constant(&ty.name, name) {
+            return Some(Target::Constant(constant));
+        }
+        let types = std::slice::from_ref(&ty.name);
+        if let Some(function) = self.index.of_traits(name, types, |_| false) {
+            return Some(with_args(function));
+        }
+        (name == "default" && self.is_own(&ty.name)).then(|| Target::Default(ty.clone()))
+    }
+
+    /// Whether a type is in the code.
+    pub fn is_own(&self, ty: &Name) -> bool {
+        self.index.structure(ty).is_some() || self.index.source.enumeration(ty).is_some()
+    }
+
+    /// The type that is written there.
+    pub fn ty(&mut self, ty: &'a Type, at: &At<'a>) -> Ty {
+        match bare_type(ty) {
+            Type::Tuple(it) => Ty::new(TUPLE, self.types(&it.elems, at)),
+            Type::Slice(it) => Ty::new(SLICE, vec![self.ty(&it.elem, at)]),
+            Type::Array(it) => {
+                let item = self.ty(&it.elem, at);
+                let length = self.eval(&it.len, at).ok().and_then(|it| it.whole());
+                let length = length.map_or(ANY.clone(), |it| Ty::new(&it.to_string(), Vec::new()));
+                Ty::new(ARRAY, vec![item, length])
+            }
+            Type::BareFn(it) => {
+                let returns = self.returned(&it.output, at);
+                Ty::new(CALL, vec![returns])
+            }
+            Type::ImplTrait(it) => self.bounded(&it.bounds, at),
+            Type::TraitObject(it) => self.bounded(&it.bounds, at),
+            Type::Path(it) => match &it.qself {
+                Some(this) => {
+                    let base = self.ty(&this.ty, at);
+                    let last = segments(&it.path).pop().unwrap_or_default();
+                    self.of_type(&base, &last)
+                }
+                None => self.path_type(&it.path, at),
+            },
+            _ => ANY.clone(),
+        }
+    }
+
+    fn types(&mut self, types: impl IntoIterator<Item = &'a Type>, at: &At<'a>) -> Vec<Ty> {
+        types.into_iter().map(|ty| self.ty(ty, at)).collect()
+    }
+
+    fn returned(&mut self, output: &'a ReturnType, at: &At<'a>) -> Ty {
+        match output {
+            ReturnType::Type(_, ty) => self.ty(ty, at),
+            ReturnType::Default => ANY.clone(),
+        }
+    }
+
+    /// What a type has because of one of its traits.
+    fn of_type(&mut self, base: &Ty, name: &str) -> Ty {
+        if let Some((module, ty)) = self.index.ty(&base.name, name) {
+            let at = At::new(module, Some(Rc::new(base.clone())));
+            return self.ty(ty, &at);
+        }
+        match name {
+            "Item" | "Target" | "Output" => base.item(),
+            _ => ANY.clone(),
+        }
+    }
+
+    /// `impl Trait` and `dyn Trait`.
+    fn bounded(
+        &mut self,
+        bounds: impl IntoIterator<Item = &'a syn::TypeParamBound>,
+        at: &At<'a>,
+    ) -> Ty {
+        for bound in bounds {
+            let syn::TypeParamBound::Trait(bound) = bound else {
+                continue;
+            };
+            let Some(last) = bound.path.segments.last() else {
+                continue;
+            };
+            let name = last.ident.to_string();
+            match &last.arguments {
+                PathArguments::Parenthesized(it) => {
+                    let returns = self.returned(&it.output, at);
+                    return Ty::new(CALL, vec![returns]);
+                }
+                PathArguments::AngleBracketed(given) => {
+                    for it in &given.args {
+                        if let syn::GenericArgument::AssocType(it) = it
+                            && it.ident == "Item"
+                        {
+                            return Ty::new(EACH, vec![self.ty(&it.ty, at)]);
+                        }
+                    }
+                    let types = given.args.iter().filter_map(|it| match it {
+                        syn::GenericArgument::Type(ty) => Some(ty),
+                        _ => None,
+                    });
+                    let types: Vec<_> = types.collect();
+                    return Ty::new(&name, self.types(types, at));
+                }
+                PathArguments::None => return Ty::new(&name, Vec::new()),
+            }
+        }
+        ANY.clone()
+    }
+
+    pub fn path_type(&mut self, path: &'a syn::Path, at: &At<'a>) -> Ty {
+        let names = segments(path);
+        let Some(last) = path.segments.last() else {
+            return ANY.clone();
+        };
+        let known = |name: &str| match name {
+            "Self" => at.this.as_deref().cloned(),
+            name => at.generic(name).cloned(),
+        };
+        match &names[..] {
+            [name] => {
+                if let Some(known) = known(name) {
+                    return known;
+                }
+            }
+            [first, .., last] => {
+                if let Some(base) = known(first) {
+                    return self.of_type(&base, last);
+                }
+            }
+            [] => {}
+        }
+        let args = match &last.arguments {
+            PathArguments::AngleBracketed(given) => {
+                let mut args = Vec::new();
+                for it in &given.args {
+                    match it {
+                        syn::GenericArgument::Type(ty) => args.push(self.ty(ty, at)),
+                        syn::GenericArgument::Const(it) => {
+                            let value = self.eval(it, at).ok();
+                            args.push(value.map_or(ANY.clone(), |it| number_type(&it)));
+                        }
+                        _ => {}
+                    }
+                }
+                args
+            }
+            _ => Vec::new(),
+        };
+        if let Some(name) = self.index.source.resolve(at.module, &names) {
+            let (_, home) = name.split_last().expect("it has at least the name");
+            let alias = self.index.source.item(&name, |item| match item {
+                Item::Type(alias) if alias.ident == *name.last()? => Some(alias),
+                _ => None,
+            });
+            let home = self.index.source.modules.get_key_value(home);
+            if let (Some(alias), Some((home, _))) = (alias, home) {
+                let mut inside = At::new(home, None);
+                let names = alias.generics.type_params().map(|it| it.ident.to_string());
+                inside.generics = Rc::new(names.zip(args).collect());
+                return self.ty(&alias.ty, &inside);
+            }
+            if self.is_own(&name) {
+                return Ty { name, args };
+            }
+        }
+        let names = self.index.source.foreign(at.module, &names);
+        if names.ends_with(&["fmt".into(), "Result".into()]) {
+            let unit = Ty::new(TUPLE, Vec::new());
+            return Ty::new("Result", vec![unit, Ty::new("Error", Vec::new())]);
+        }
+        Ty::new(&names[names.len() - 1], args)
+    }
+
+    /// What `::<A, B>` says of the generic types of a function.
+    fn given_types(&mut self, arguments: &'a PathArguments, at: &At<'a>) -> Vec<Ty> {
+        let PathArguments::AngleBracketed(given) = arguments else {
+            return Vec::new();
+        };
+        self.turbofish(given, at)
+    }
+
+    fn turbofish(
+        &mut self,
+        given: &'a syn::AngleBracketedGenericArguments,
+        at: &At<'a>,
+    ) -> Vec<Ty> {
+        let mut types = Vec::new();
+        for it in &given.args {
+            match it {
+                syn::GenericArgument::Type(ty) => types.push(self.ty(ty, at)),
+                syn::GenericArgument::Const(it) => {
+                    let value = self.eval(it, at).ok();
+                    types.push(value.map_or(ANY.clone(), |it| number_type(&it)));
+                }
+                _ => {}
+            }
+        }
+        types
+    }
+
+    /// What a constant is worth. It is only looked at once, as the ones that are `static` can
+    /// change.
+    pub fn constant_slot(&mut self, it: Constant<'a>) -> Result<'a, Shared<Value<'a>>> {
+        let key = std::ptr::from_ref(it.value);
+        if let Some(slot) = self.constants.get(&key) {
+            return Ok(slot.clone());
+        }
+        let mut at = At::new(it.module, None);
+        at.this = it.of.map(|of| Rc::new(self.ty(of, &at)));
+        let ty = self.ty(it.ty, &at);
+        let value = self.typed_value(it.value, &at, &ty)?;
+        let slot = shared(value);
+        self.constants.insert(key, slot.clone());
+        Ok(slot)
+    }
+
+    pub fn constant(&mut self, it: Constant<'a>) -> Result<'a> {
+        let slot = self.constant_slot(it)?;
+        let value = slot.borrow().clone();
+        Ok(value)
+    }
+
+    /// The place of a `static`.
+    pub fn fixed(
+        &mut self,
+        it: &'a syn::ExprPath,
+        at: &At<'a>,
+    ) -> Result<'a, Option<Shared<Value<'a>>>> {
+        match self.target(&segments(&it.path), at) {
+            Target::Constant(constant) => self.constant_slot(constant).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn path(&mut self, it: &'a syn::ExprPath, at: &At<'a>) -> Result<'a> {
+        if let Some(name) = it.path.get_ident() {
+            let name = name.to_string();
+            if let Some(value) = at.get(&name) {
+                return Ok(value);
+            }
+            // `const N: usize`.
+            if let Some(number) = at.generic(&name).and_then(Ty::foreign) {
+                match number.parse::<i128>() {
+                    Ok(number) => return Ok(Value::Integer(number, Whole::Usize)),
+                    Err(_) if number == "true" => return Ok(Value::Bool(true)),
+                    Err(_) if number == "false" => return Ok(Value::Bool(false)),
+                    Err(_) => {}
+                }
+            }
+        }
+        let path = self.whole_path(it, at);
+        Ok(match self.target(&path, at) {
+            Target::Function(mut function) => {
+                if let Some(this) = self.written_type(it, at) {
+                    function.this = Some(Rc::new(this));
+                }
+                Value::Function(Rc::new(function))
+            }
+            Target::Constant(constant) => self.constant(constant)?,
+            Target::Maker(ty, variant) => self.maker(ty, variant),
+            Target::Default(ty) => {
+                Value::Native(Rc::new([ty.name, vec!["default".into()]].concat()))
+            }
+            Target::Native(path) => self.native_path(path),
+        })
+    }
+
+    /// One without anything inside is already a value.
+    fn maker(&self, ty: Ty, variant: Option<String>) -> Value<'a> {
+        let is_empty = match &variant {
+            Some(name) => {
+                let item = self.index.source.enumeration(&ty.name);
+                let mut variants = item.iter().flat_map(|item| &item.variants);
+                variants.any(|it| it.ident == name && it.fields.is_empty())
+            }
+            None => {
+                let item = self.index.structure(&ty.name);
+                item.is_some_and(|item| item.fields.is_empty())
+            }
+        };
+        match (is_empty, variant) {
+            (true, Some(name)) => self.variant(ty, name, Vec::new()),
+            (true, None) => Value::structure(ty, Vec::new()),
+            (false, variant) => Value::Maker(Rc::new((ty, variant))),
+        }
+    }
+
+    fn variant(&self, ty: Ty, name: String, fields: Fields<'a>) -> Value<'a> {
+        let item = self.index.source.enumeration(&ty.name);
+        let mut variants = item.iter().flat_map(|item| &item.variants);
+        Value::Variant(Rc::new(Variant {
+            index: variants.position(|it| it.ident == name).unwrap_or(0),
+            ty,
+            name,
+            fields,
+        }))
+    }
+
+    /// `<Type as Trait>::name` without its trait.
+    fn whole_path(&mut self, it: &'a syn::ExprPath, at: &At<'a>) -> Name {
+        let mut path = segments(&it.path);
+        if let Some(this) = &it.qself {
+            let ty = self.ty(&this.ty, at);
+            let last = path.pop().unwrap_or_default();
+            let mut start = ty.name;
+            if self.is_own(&start) {
+                start.insert(0, "crate".into());
+            }
+            path = [start, vec![last]].concat();
+        }
+        path
+    }
+
+    /// `Grid<3, 2>` in `Grid::<3, 2>::new`.
+    fn written_type(&mut self, it: &'a syn::ExprPath, at: &At<'a>) -> Option<Ty> {
+        let index = it.path.segments.len().checked_sub(2)?;
+        let args = self.given_types(&it.path.segments[index].arguments, at);
+        let names = segments(&it.path);
+        let name = self.index.name(at.module, &names[..=index])?;
+        (!args.is_empty()).then_some(Ty { name, args })
+    }
+
+    pub fn call_expression(&mut self, it: &'a syn::ExprCall, at: &At<'a>, want: &Ty) -> Result<'a> {
+        let Expr::Path(called) = bare(&it.func) else {
+            let function = self.eval(&it.func, at)?;
+            let arguments = self.arguments(&it.args, at, &[])?;
+            return self.call(&function, arguments, want);
+        };
+        if let Some(name) = called.path.get_ident()
+            && let Some(function) = at.get(&name.to_string())
+        {
+            let arguments = self.arguments(&it.args, at, &[])?;
+            return self.call(&function, arguments, want);
+        }
+        let path = self.whole_path(called, at);
+        match self.target(&path, at) {
+            Target::Function(mut function) => {
+                if let Some(this) = self.written_type(called, at) {
+                    function.this = Some(Rc::new(this));
+                }
+                let last = called.path.segments.last();
+                let given = last.map(|it| self.given_types(&it.arguments, at));
+                let names = function.sig.generics.params.iter().filter_map(generic_name);
+                let generics = names.zip(given.unwrap_or_default());
+                function.generics = Rc::new(generics.collect());
+                let types = self.parameters(&function);
+                let arguments = self.arguments(&it.args, at, &types)?;
+                let function = self.choose(function, &arguments)?;
+                self.function(&function, arguments, want)
+            }
+            Target::Default(ty) => self.default_of(&ty),
+            Target::Maker(ty, variant) => {
+                let types = self.fields_of(&ty, variant.as_deref());
+                let types: Vec<_> = types.into_iter().map(|it| it.1).collect();
+                let arguments = self.arguments(&it.args, at, &types)?;
+                let mut fields = Vec::new();
+                for (index, value) in arguments.into_iter().enumerate() {
+                    let value = self.typed(value, types.get(index).unwrap_or(&ANY))?;
+                    fields.push((index.to_string(), value));
+                }
+                Ok(match variant {
+                    Some(name) => self.variant(ty, name, fields),
+                    None => Value::structure(ty, fields),
+                })
+            }
+            Target::Constant(constant) => {
+                let function = self.constant(constant)?;
+                let arguments = self.arguments(&it.args, at, &[])?;
+                self.call(&function, arguments, want)
+            }
+            Target::Native(path) => {
+                let last = path.last().map(String::as_str);
+                // Nobody else has it after this.
+                if let (Some("drop"), Some(Expr::Path(given))) = (last, it.args.first())
+                    && let Some(name) = given.path.get_ident()
+                    && let Some(slot) = at.slot(&name.to_string())
+                {
+                    *slot.borrow_mut() = Value::Unknown;
+                    return Ok(Value::Unit);
+                }
+                if let Some("format") = last
+                    && path.len() == 1
+                {
+                    return self.format(it.args.iter(), at);
+                }
+                let inside = match last {
+                    Some("Some" | "Ok") => want.arg(0).clone(),
+                    Some("Err") => want.arg(1).clone(),
+                    Some("new") => want.held().clone(),
+                    _ => ANY.clone(),
+                };
+                // The type that is written before the last name: `Vec::<u8>::from`.
+                let of = match path.len() {
+                    0 | 1 => ANY.clone(),
+                    count => {
+                        let segment = called.path.segments.iter().rev().nth(1);
+                        let args = segment.map(|it| self.given_types(&it.arguments, at));
+                        let ty = called.qself.as_ref().map(|it| self.ty(&it.ty, at));
+                        let ty = ty.or_else(|| {
+                            let name = called.path.segments.first()?.ident.to_string();
+                            at.generic(&name).cloned()
+                        });
+                        ty.unwrap_or(Ty::new(&path[count - 2], args.unwrap_or_default()))
+                    }
+                };
+                let last = called.path.segments.last();
+                let given = last.map(|it| self.given_types(&it.arguments, at));
+                let given = given.unwrap_or_default();
+                let sized = Ty::new(ARRAY, given.clone());
+                let is_array = path.ends_with(&["array".into(), "from_fn".into()]);
+                let want = if is_array && given.len() > 1 {
+                    &sized
+                } else {
+                    want
+                };
+                let given = given.first().cloned().unwrap_or_default();
+                let arguments = self.arguments(&it.args, at, &[inside])?;
+                self.native_function(&path, arguments, &of, &given, want)
+            }
+        }
+    }
+
+    fn arguments(
+        &mut self,
+        expressions: impl IntoIterator<Item = &'a Expr>,
+        at: &At<'a>,
+        types: &[Ty],
+    ) -> Result<'a, Values<'a>> {
+        let mut values = Vec::new();
+        for (index, it) in expressions.into_iter().enumerate() {
+            values.push(self.value(it, at, types.get(index).unwrap_or(&ANY))?);
+        }
+        Ok(values)
+    }
+
+    /// The types of what a function takes, without its `self`.
+    fn parameters(&mut self, function: &Function<'a>) -> Vec<Ty> {
+        let mut at = At::new(function.module, function.this.clone());
+        at.generics = function.generics.clone();
+        let inputs = function.sig.inputs.iter();
+        let types = inputs.filter_map(|input| match input {
+            FnArg::Typed(input) => Some(&*input.ty),
+            FnArg::Receiver(_) => None,
+        });
+        let types: Vec<_> = types.collect();
+        self.types(types, &at)
+    }
+
+    /// The types of the fields of a `struct` or a variant, with their names.
+    fn fields_of(&mut self, ty: &Ty, variant: Option<&str>) -> Vec<(String, Ty)> {
+        let (fields, generics) = match variant {
+            Some(name) => {
+                let Some(item) = self.index.source.enumeration(&ty.name) else {
+                    return Vec::new();
+                };
+                let found = item.variants.iter().find(|it| it.ident == name);
+                (found.map(|it| &it.fields), &item.generics)
+            }
+            None => match self.index.structure(&ty.name) {
+                Some(item) => (Some(&item.fields), &item.generics),
+                None => return Vec::new(),
+            },
+        };
+        let home = ty.name.split_last().map_or(&[][..], |it| it.1);
+        let Some((home, _)) = self.index.source.modules.get_key_value(home) else {
+            return Vec::new();
+        };
+        let mut at = At::new(home, Some(Rc::new(ty.clone())));
+        let names = generics.params.iter().filter_map(generic_name);
+        at.generics = Rc::new(names.zip(ty.args.iter().cloned()).collect());
+        let mut types = Vec::new();
+        for (index, field) in fields.into_iter().flatten().enumerate() {
+            let name = match &field.ident {
+                Some(name) => name.to_string(),
+                None => index.to_string(),
+            };
+            types.push((name, self.ty(&field.ty, &at)));
+        }
+        types
+    }
+
+    /// A type can be made `from` several, and each one has its function. So can be what it is
+    /// multiplied by.
+    pub fn choose(
+        &mut self,
+        function: Function<'a>,
+        arguments: &[Value<'a>],
+    ) -> Result<'a, Function<'a>> {
+        let (Some(this), Some(argument)) = (function.this.clone(), arguments.last()) else {
+            return Ok(function);
+        };
+        let name = function.sig.ident.to_string();
+        let functions: Vec<_> = self.index.functions(&this.name, &name);
+        if functions.len() < 2 || function.of.is_none() {
+            return Ok(function);
+        }
+        let functions: Vec<_> = functions.into_iter().cloned().collect();
+        let mut maybe = None;
+        for mut other in functions {
+            other.this = Some(this.clone());
+            other.generics = function.generics.clone();
+            let types = self.parameters(&other);
+            match types.last().map(|ty| self.is_of(argument, ty)) {
+                Some(Some(true)) => return Ok(other),
+                Some(None) => maybe = maybe.or(Some(other)),
+                _ => {}
+            }
+        }
+        Ok(maybe.unwrap_or(function))
+    }
+
+    /// Whether a value is of a type, when it can be known.
+    pub fn is_of(&self, value: &Value<'a>, ty: &Ty) -> Option<bool> {
+        let value = value.open();
+        if let Some(own) = value.ty() {
+            return Some(own.name == ty.name);
+        }
+        let name = ty.held().foreign()?;
+        if self.is_own(&ty.name) {
+            return Some(false);
+        }
+        Some(match &value {
+            Value::Integer(_, Whole::Any) => match Whole::of(name) {
+                Some(Whole::I32) => true,
+                Some(_) => return None,
+                None => false,
+            },
+            Value::Number(_, Float::Any) => match Float::of(name) {
+                Some(Float::F64) => true,
+                Some(_) => return None,
+                None => false,
+            },
+            Value::Integer(_, whole) => whole.name() == name,
+            Value::Number(_, float) => Float::of(name) == Some(*float),
+            Value::Text(_) => matches!(name, "str" | "String" | "SharedString"),
+            Value::Bool(_) => name == "bool",
+            Value::Char(_) => name == "char",
+            Value::Color(_) => matches!(name, "Hsla" | "Rgba"),
+            Value::Length(_) => name.contains("Length") || matches!(name, "Pixels" | "Rems"),
+            Value::Option(_) => name == "Option",
+            Value::Good(_) | Value::Error(_) => name == "Result",
+            Value::Tuple(_) | Value::Unit => name == TUPLE,
+            Value::List(list) => match list.kind {
+                Kind::Array => name == ARRAY || name == SLICE,
+                Kind::Set => name == "HashSet",
+                Kind::Sorted => name == "BTreeSet",
+                _ => matches!(name, "Vec" | SLICE | "VecDeque" | "LinkedList"),
+            },
+            Value::Map(_) => name.ends_with("Map"),
+            _ => return None,
+        })
+    }
+
+    pub fn method_expression(
+        &mut self,
+        it: &'a syn::ExprMethodCall,
+        at: &At<'a>,
+        want: &Ty,
+    ) -> Result<'a> {
+        let name = it.method.to_string();
+        let given = match &it.turbofish {
+            Some(given) => self.turbofish(given, at),
+            None => Vec::new(),
+        };
+        let turbofish = given.first().unwrap_or(&ANY);
+        let wanted = native::wanted_of(&name, want, turbofish);
+        let receiver = self.eval_as(&it.receiver, at, &wanted)?;
+        let read = receiver.read();
+
+        // What is behind it can have the method too.
+        let mut there = read.clone();
+        let mut is_behind = false;
+        let mut found = self.own_function(&there, &name);
+        while found.is_none() {
+            there = match &there {
+                Value::Counted(value) => (**value).clone(),
+                Value::Struct(_) if !native::is_of_all(&name) => {
+                    let Some(inside) = self.derefs(&there, "deref")? else {
+                        break;
+                    };
+                    let inside_changes = native::changes(&inside.read(), &name)
+                        || self.takes_place(&inside.read(), &name);
+                    match inside_changes {
+                        true => self.derefs(&there, "deref_mut")?.unwrap_or(inside),
+                        false => inside,
+                    }
+                }
+                _ => break,
+            };
+            is_behind |= matches!(there, Value::Place(_)) || matches!(read, Value::Struct(_));
+            found = self.own_function(&there.read(), &name);
+        }
+        if let Some(mut function) = found {
+            let names = function.sig.generics.params.iter().filter_map(generic_name);
+            function.generics = Rc::new(names.zip(given.iter().cloned()).collect());
+            if function.this.is_none() || there.read().ty().is_some_and(|it| !it.args.is_empty()) {
+                function.this = Some(Rc::new(type_of(&there.read())));
+            }
+            let types = self.parameters(&function);
+            let arguments = self.arguments(&it.args, at, &types)?;
+            let this = function.sig.receiver();
+            let changes = this.is_some_and(|it| it.reference.is_some() && it.mutability.is_some());
+            let this = if !changes {
+                self.moved(&there.read())
+            } else if matches!(there, Value::Place(_)) {
+                there
+            } else if matches!(receiver, Value::Place(_)) {
+                receiver
+            } else if is_place(&it.receiver) {
+                self.place(&it.receiver, at)?
+            } else {
+                there
+            };
+            let this = if matches!(this, Value::Unknown) {
+                read
+            } else {
+                this
+            };
+            let given = [vec![this], arguments].concat();
+            let function = self.choose(function, &given)?;
+            return self.function(&function, given, want);
+        }
+        if !is_behind {
+            there = receiver;
+        }
+        let there = match there {
+            there @ Value::Place(_) => there,
+            // What is not shared can only change where it is.
+            there if native::changes(&there, &name) && is_place(&it.receiver) => {
+                match self.place(&it.receiver, at)? {
+                    Value::Unknown => there,
+                    place => place,
+                }
+            }
+            there => there,
+        };
+        // What it had is not there, but its type can be known.
+        let known;
+        let want = match name.as_str() {
+            "unwrap_or_default" if want.is_any() => {
+                known = self.known(&it.receiver, at).arg(0).clone();
+                &known
+            }
+            _ => want,
+        };
+        let types = native::given_to(&there, &name);
+        let arguments = self.arguments(&it.args, at, &types)?;
+        self.method(there, &name, arguments, turbofish, want)
+    }
+
+    /// Whether a method of the code changes what it is called on.
+    fn takes_place(&self, value: &Value<'a>, name: &str) -> bool {
+        let function = self.own_function(value, name);
+        let receiver = function.and_then(|it| it.sig.receiver());
+        receiver.is_some_and(|it| it.reference.is_some() && it.mutability.is_some())
+    }
+
+    /// The type of an expression by how it is written, when what it is worth doesn't say it: a
+    /// `None` is the same for all of them.
+    pub fn known(&mut self, expression: &'a Expr, at: &At<'a>) -> Ty {
+        match bare(expression) {
+            Expr::Unary(it) if matches!(it.op, syn::UnOp::Deref(_)) => self.known(&it.expr, at),
+            Expr::Try(it) => self.known(&it.expr, at).arg(0).clone(),
+            Expr::Cast(it) => self.ty(&it.ty, at),
+            Expr::Path(it) => match it.path.get_ident() {
+                Some(name) => {
+                    let name = name.to_string();
+                    match at.ty(&name) {
+                        Some(ty) if !ty.is_any() => (*ty).clone(),
+                        Some(_) => at.get(&name).map_or(ANY.clone(), |it| type_of(&it)),
+                        None => match self.target(&[name], at) {
+                            Target::Constant(it) => self.ty(it.ty, &At::new(it.module, None)),
+                            _ => ANY.clone(),
+                        },
+                    }
+                }
+                None => ANY.clone(),
+            },
+            Expr::Field(it) => {
+                let base = self.known(&it.base, at);
+                let name = member(&it.member);
+                let base = match base.foreign() {
+                    Some("Rc" | "Arc" | "RefCell" | "Ref" | "RefMut") => base.arg(0).clone(),
+                    _ => base,
+                };
+                if base.is(TUPLE) {
+                    return name.parse().map_or(ANY.clone(), |it| base.arg(it).clone());
+                }
+                let mut fields = self.fields_of(&base, None).into_iter();
+                fields
+                    .find(|it| it.0 == name)
+                    .map_or(ANY.clone(), |it| it.1)
+            }
+            Expr::Index(it) => {
+                let base = self.known(&it.expr, at);
+                match (bare(&it.index), base.foreign()) {
+                    (Expr::Range(_), _) => base,
+                    (_, Some("HashMap" | "BTreeMap")) => base.arg(1).clone(),
+                    _ => base.arg(0).clone(),
+                }
+            }
+            Expr::Struct(it) => self.path_type(&it.path, at),
+            Expr::Call(it) => match bare(&it.func) {
+                Expr::Path(called) => {
+                    let path = self.whole_path(called, at);
+                    match self.target(&path, at) {
+                        Target::Function(it) => self.gives(&it),
+                        Target::Maker(ty, _) => ty,
+                        _ => ANY.clone(),
+                    }
+                }
+                _ => ANY.clone(),
+            },
+            Expr::MethodCall(it) => {
+                let base = self.known(&it.receiver, at);
+                let name = it.method.to_string();
+                if let Some(function) = self.index.functions(&base.name, &name).first() {
+                    let mut function = (*function).clone();
+                    function.this = Some(Rc::new(base));
+                    return self.gives(&function);
+                }
+                let maybe = |ty: &Ty| Ty::new("Option", vec![ty.clone()]);
+                match (name.as_str(), base.foreign()) {
+                    (
+                        "clone" | "cloned" | "copied" | "as_ref" | "as_mut" | "as_deref" | "take"
+                        | "filter" | "or" | "xor" | "or_else" | "inspect" | "rev" | "to_owned"
+                        | "skip" | "step_by" | "iter" | "into_iter" | "iter_mut" | "peekable",
+                        _,
+                    ) => base,
+                    ("get" | "get_mut" | "remove", Some("HashMap" | "BTreeMap")) => {
+                        maybe(base.arg(1))
+                    }
+                    (
+                        "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "borrow"
+                        | "borrow_mut" | "lock" | "into_inner",
+                        _,
+                    ) => base.arg(0).clone(),
+                    ("ok", _) => maybe(base.arg(0)),
+                    ("err", _) => maybe(base.arg(1)),
+                    (
+                        "get" | "get_mut" | "first" | "last" | "first_mut" | "last_mut" | "pop"
+                        | "pop_front" | "pop_back" | "front" | "back" | "next" | "next_back"
+                        | "max" | "min" | "nth" | "find" | "peek",
+                        Some(
+                            "Vec" | ARRAY | SLICE | "VecDeque" | "HashSet" | "BTreeSet"
+                            | "BinaryHeap" | EACH,
+                        ),
+                    ) => maybe(base.arg(0)),
+                    _ => ANY.clone(),
+                }
+            }
+            _ => ANY.clone(),
+        }
+    }
+
+    fn gives(&mut self, function: &Function<'a>) -> Ty {
+        let mut at = At::new(function.module, function.this.clone());
+        at.generics = function.generics.clone();
+        self.returned(&function.sig.output, &at)
+    }
+
+    pub fn structure(&mut self, it: &'a syn::ExprStruct, at: &At<'a>, want: &Ty) -> Result<'a> {
+        let path = segments(&it.path);
+        let (ty, variant) = match self.target(&path, at) {
+            Target::Maker(ty, variant) => (Some(ty), variant),
+            _ => {
+                let ty = self.path_type(&it.path, at);
+                (Some(ty).filter(|ty| self.is_own(&ty.name)), None)
+            }
+        };
+        let Some(mut ty) = ty else {
+            let mut fields = Vec::new();
+            for field in &it.fields {
+                fields.push((member(&field.member), self.value(&field.expr, at, &ANY)?));
+            }
+            let rest = self.maybe_rest(&it.rest, at)?;
+            let made = native::structure(&path, &fields, &rest);
+            let ty = Ty::new(&path[path.len() - 1], Vec::new());
+            return Ok(made.unwrap_or_else(|| Value::structure(ty, fields)));
+        };
+        // It is what it is inside of its `impl`, or what someone waits for.
+        if ty.args.is_empty() {
+            let this = at.this.as_deref().filter(|this| this.name == ty.name);
+            let known = this.or(Some(want.held()).filter(|want| want.name == ty.name));
+            ty.args = known.map_or(Vec::new(), |it| it.args.clone());
+        }
+        let types = self.fields_of(&ty, variant.as_deref());
+        let mut given = Vec::new();
+        for field in &it.fields {
+            let name = member(&field.member);
+            let ty = types
+                .iter()
+                .find(|it| it.0 == name)
+                .map_or(&ANY, |it| &it.1);
+            given.push((name, self.typed_value(&field.expr, at, ty)?));
+        }
+        if let Some(rest) = &it.rest {
+            let rest = match self.eval_as(rest, at, &ty)?.read() {
+                Value::Default => self.default_of(&ty)?,
+                rest => rest,
+            };
+            if let Value::Struct(rest) = rest {
+                for (name, value) in rest.fields.borrow().iter() {
+                    if !given.iter().any(|it| it.0 == *name) {
+                        given.push((name.clone(), self.moved(value)));
+                    }
+                }
+            }
+        }
+        // As they are declared, and not as they are written.
+        let place = |name: &str| types.iter().position(|it| it.0 == name);
+        given.sort_by_key(|it| place(&it.0));
+        Ok(match variant {
+            Some(name) => self.variant(ty, name, given),
+            None => Value::structure(ty, given),
+        })
+    }
+
+    fn maybe_rest(&mut self, rest: &'a Option<Box<Expr>>, at: &At<'a>) -> Result<'a> {
+        match rest {
+            Some(rest) => Ok(self.eval(rest, at)?.read()),
+            None => Ok(Value::Unit),
+        }
+    }
+
+    /// Calls whatever can be called.
+    pub fn call(&mut self, function: &Value<'a>, arguments: Values<'a>, want: &Ty) -> Result<'a> {
+        self.step()?;
+        match function.open() {
+            Value::Closure(closure) => {
+                let mut at = closure.at.inside();
+                for (pattern, value) in closure.code.inputs.iter().zip(&arguments) {
+                    self.fits(pattern, value, &at)?;
+                }
+                let returns = match &closure.code.output {
+                    ReturnType::Type(_, ty) => self.ty(ty, &at),
+                    ReturnType::Default => want.clone(),
+                };
+                at.returns = Rc::new(returns.clone());
+                let body = &closure.code.body;
+                self.deeper(&returns, |machine| machine.value(body, &at, &returns))
+            }
+            Value::Function(function) => {
+                let function = self.choose((*function).clone(), &arguments)?;
+                self.function(&function, arguments, want)
+            }
+            Value::Maker(made) => {
+                let (ty, variant) = &*made;
+                let types = self.fields_of(ty, variant.as_deref());
+                let mut fields = Vec::new();
+                for (index, value) in arguments.into_iter().enumerate() {
+                    let ty = types.get(index).map_or(&ANY, |it| &it.1);
+                    fields.push((index.to_string(), self.typed(value, ty)?));
+                }
+                Ok(match variant {
+                    Some(name) => self.variant(ty.clone(), name.clone(), fields),
+                    None => Value::structure(ty.clone(), fields),
+                })
+            }
+            Value::Native(path) => {
+                if let Some((last, ty)) = path.split_last()
+                    && last == "default"
+                    && self.is_own(&ty.to_vec())
+                {
+                    let ty = Ty {
+                        name: ty.to_vec(),
+                        args: Vec::new(),
+                    };
+                    return self.default_of(&ty);
+                }
+                let of = match path.len() {
+                    0 | 1 => ANY.clone(),
+                    count => Ty::new(&path[count - 2], Vec::new()),
+                };
+                self.native_function(&path, arguments, &of, &ANY, want)
+            }
+            _ => Ok(Value::Unknown),
+        }
+    }
+
+    /// Runs the code of a function, where `return` ends.
+    fn deeper(&mut self, returns: &Ty, run: impl FnOnce(&mut Self) -> Result<'a>) -> Result<'a> {
+        self.depth += 1;
+        if self.depth > DEEPEST {
+            self.depth -= 1;
+            return Err(Exit::Stop("it goes too deep".into()));
+        }
+        let value = run(self);
+        self.depth -= 1;
+        let value = match value {
+            Err(Exit::Return(value)) => value,
+            value => value?,
+        };
+        self.typed(value, returns)
+    }
+
+    pub fn function(&mut self, it: &Function<'a>, arguments: Values<'a>, want: &Ty) -> Result<'a> {
+        let receiver = arguments.first().filter(|_| it.sig.receiver().is_some());
+        let receiver = receiver.map(|it| type_of(&it.open()));
+        let mut this = it.this.clone();
+        if let Some(receiver) = receiver
+            && (this.is_none() || !receiver.args.is_empty() && !receiver.is_any())
+            && this.as_ref().is_none_or(|this| this.name == receiver.name)
+        {
+            this = Some(Rc::new(receiver));
+        }
+        // What it makes can say what it is of.
+        if let Some(known) = &this
+            && known.args.is_empty()
+            && known.name == want.held().name
+        {
+            this = Some(Rc::new(want.held().clone()));
+        }
+        let mut generics = it.generics.to_vec();
+        if let (Some(block), Some(this)) = (it.block, &this)
+            && let Some(path) = path_of(&block.self_ty)
+            && let Some(last) = path.segments.last()
+            && let PathArguments::AngleBracketed(names) = &last.arguments
+        {
+            let names = names
+                .args
+                .iter()
+                .filter(|it| !matches!(it, syn::GenericArgument::Lifetime(_)));
+            for (name, ty) in names.zip(&this.args) {
+                if let syn::GenericArgument::Type(Type::Path(name)) = name
+                    && let Some(name) = name.path.get_ident()
+                    && !ty.is_any()
+                {
+                    generics.push((name.to_string(), ty.clone()));
+                }
+            }
+        }
+        // What was not said is known by what it was given.
+        let params = it.sig.generics.type_params();
+        let params: Vec<_> = params.map(|it| it.ident.to_string()).collect();
+        for (input, value) in it.sig.inputs.iter().zip(&arguments) {
+            let FnArg::Typed(input) = input else { continue };
+            let Some(name) = path_of(&input.ty).and_then(syn::Path::get_ident) else {
+                continue;
+            };
+            let name = name.to_string();
+            if params.contains(&name) && !generics.iter().any(|it| it.0 == name) {
+                let ty = type_of(&value.open());
+                if !ty.is_any() {
+                    generics.push((name, ty));
+                }
+            }
+        }
+        // And by what is waited of it.
+        if let ReturnType::Type(_, ty) = &it.sig.output
+            && let Some(name) = path_of(ty).and_then(syn::Path::get_ident)
+            && !want.is_any()
+        {
+            let name = name.to_string();
+            if params.contains(&name) && !generics.iter().any(|it| it.0 == name) {
+                generics.push((name, want.clone()));
+            }
+        }
+        let mut at = At::new(it.module, this);
+        at.generics = Rc::new(generics);
+        for (input, value) in it.sig.inputs.iter().zip(arguments) {
+            match input {
+                FnArg::Receiver(_) => at.bind("self".into(), value),
+                FnArg::Typed(input) => {
+                    let ty = self.ty(&input.ty, &at);
+                    let value = self.typed(value, &ty)?;
+                    self.fits(&input.pat, &value, &at)?;
+                    if let syn::Pat::Ident(it) = &*input.pat {
+                        at.say(&it.ident.to_string(), &ty);
+                    }
+                }
+            }
+        }
+        let returns = self.returned(&it.sig.output, &at);
+        let returns = match returns.foreign() {
+            Some(name) if name.starts_with(char::is_uppercase) && returns.args.is_empty() => {
+                // `impl Trait` says less than who asks for it.
+                let is_known = Whole::of(name).is_some() || name == "String";
+                if is_known || want.is_any() {
+                    returns
+                } else {
+                    want.clone()
+                }
+            }
+            None => want.clone(),
+            _ => returns,
+        };
+        at.returns = Rc::new(returns.clone());
+        let value = self.deeper(&returns, |machine| machine.block(it.body, &at, &returns))?;
+        match &it.sig.output {
+            ReturnType::Type(..) => Ok(value),
+            ReturnType::Default => Ok(Value::Unit),
+        }
+    }
+
+    /// A value that goes somewhere else. What is copied, and not moved, is another one there.
+    pub fn moved(&self, value: &Value<'a>) -> Value<'a> {
+        if !self.is_copied(value) {
+            return value.clone();
+        }
+        let fields = |fields: &Fields<'a>| -> Fields<'a> {
+            let fields = fields.iter();
+            fields
+                .map(|(name, it)| (name.clone(), self.moved(it)))
+                .collect()
+        };
+        match value {
+            Value::List(list) => {
+                Value::of_kind(list.kind, list.all().iter().map(|it| self.moved(it)))
+            }
+            Value::Struct(it) => Value::structure(it.ty.clone(), fields(&it.fields.borrow())),
+            Value::Option(Some(it)) => Value::some(self.moved(it)),
+            Value::Good(it) => Value::good(self.moved(it)),
+            Value::Error(it) => Value::error(self.moved(it)),
+            Value::Tuple(it) => Value::tuple(it.iter().map(|it| self.moved(it))),
+            Value::Variant(it) => Value::Variant(Rc::new(Variant {
+                ty: it.ty.clone(),
+                name: it.name.clone(),
+                index: it.index,
+                fields: fields(&it.fields),
+            })),
+            _ => value.clone(),
+        }
+    }
+
+    fn is_copied(&self, value: &Value<'a>) -> bool {
+        match value {
+            Value::List(list) => list.kind == Kind::Array,
+            Value::Struct(it) => self.index.has(&it.ty.name, "Copy"),
+            Value::Option(Some(it)) | Value::Good(it) | Value::Error(it) => self.is_copied(it),
+            Value::Tuple(it) => it.iter().any(|it| self.is_copied(it)),
+            Value::Variant(it) => it.fields.iter().any(|it| self.is_copied(&it.1)),
+            _ => false,
+        }
+    }
+
+    /// `into()`, with the `From` that the code has for it.
+    pub fn convert(&mut self, value: Value<'a>, to: &Ty) -> Result<'a> {
+        let to = to.held();
+        if to.is_any() || value.open().ty().is_some_and(|ty| ty.name == to.name) {
+            return Ok(value);
+        }
+        let is_own = self.is_own(&to.name);
+        if is_own || value.open().ty().is_some() {
+            let functions = self.index.functions(&to.name, "from");
+            if let Some(function) = functions.first() {
+                let mut function = (*function).clone();
+                if !to.args.is_empty() {
+                    function.this = Some(Rc::new(to.clone()));
+                }
+                let given = vec![value];
+                let function = self.choose(function, &given)?;
+                return self.function(&function, given, to);
+            }
+            if let Some(function) = self.own_function(&value.open(), "into") {
+                return self.function(&function, vec![value], to);
+            }
+        }
+        if to.is("Option") && !matches!(value.open(), Value::Option(_)) {
+            let value = self.convert(value, to.arg(0))?;
+            return Ok(Value::some(value));
+        }
+        self.made_from(value, to)
+    }
+
+    /// A value, now that its type is known.
+    pub fn typed(&mut self, value: Value<'a>, ty: &Ty) -> Result<'a> {
+        if ty.is_any() {
+            return Ok(value);
+        }
+        let ty = ty.held();
+        Ok(match &value {
+            Value::Default => self.default_of(ty)?,
+            Value::Integer(it, Whole::Any) => {
+                let name = ty.foreign().unwrap_or_default();
+                match (Whole::of(name), Float::of(name)) {
+                    (Some(whole), _) => Value::Integer(*it, whole),
+                    (_, Some(float)) => Value::Number(*it as f64, float),
+                    _ => value,
+                }
+            }
+            Value::Number(it, Float::Any) => match Float::of(ty.foreign().unwrap_or_default()) {
+                Some(float) => Value::Number(float.round(*it), float),
+                None => value,
+            },
+            Value::Option(Some(it)) if ty.is("Option") && self.is_typed(it, ty.arg(0)) => {
+                Value::some(self.typed((**it).clone(), ty.arg(0))?)
+            }
+            Value::Good(it) if ty.is("Result") && self.is_typed(it, ty.arg(0)) => {
+                Value::good(self.typed((**it).clone(), ty.arg(0))?)
+            }
+            Value::Error(it) if ty.is("Result") && self.is_typed(it, ty.arg(1)) => {
+                Value::error(self.typed((**it).clone(), ty.arg(1))?)
+            }
+            Value::Tuple(it) if ty.is(TUPLE) && it.len() == ty.args.len() => {
+                let mut values = Vec::new();
+                for (it, ty) in it.iter().zip(&ty.args) {
+                    values.push(self.typed(it.clone(), ty)?);
+                }
+                Value::tuple(values)
+            }
+            Value::List(list) if list.kind == Kind::Loose => self.collect(list.all(), ty)?,
+            // Where it is, because others can have it too.
+            Value::List(list) if ty.foreign().is_some() => {
+                let item = ty.item();
+                let all = list.all();
+                match all.first() {
+                    Some(first) if self.is_typed(first, &item) => {
+                        let mut values = Vec::new();
+                        for it in all {
+                            values.push(self.typed(it, &item)?);
+                        }
+                        list.put_all(values);
+                    }
+                    _ => {}
+                }
+                value
+            }
+            Value::Counted(it) if matches!(ty.foreign(), Some("Rc" | "Arc")) => {
+                match self.is_typed(it, ty.arg(0)) && Rc::strong_count(it) == 1 {
+                    true => Value::Counted(Rc::new(self.typed((**it).clone(), ty.arg(0))?)),
+                    false => value,
+                }
+            }
+            Value::Cell(cell) => {
+                let inside = cell.value.borrow().clone();
+                if self.is_typed(&inside, ty.arg(0)) {
+                    let inside = self.typed(inside, ty.arg(0))?;
+                    *cell.value.borrow_mut() = inside;
+                }
+                value
+            }
+            _ => value,
+        })
+    }
+
+    /// Whether knowing its type can change it.
+    fn is_typed(&self, value: &Value<'a>, ty: &Ty) -> bool {
+        if ty.is_any() {
+            return false;
+        }
+        match value {
+            Value::Default => true,
+            Value::Integer(_, Whole::Any) | Value::Number(_, Float::Any) => true,
+            Value::Option(Some(it)) | Value::Good(it) => self.is_typed(it, ty.arg(0)),
+            Value::Error(it) => self.is_typed(it, ty.arg(1)),
+            Value::Tuple(it) => {
+                let mut both = it.iter().zip(&ty.args);
+                both.any(|(it, ty)| self.is_typed(it, ty))
+            }
+            Value::List(list) if list.kind == Kind::Loose => true,
+            Value::List(list) => list.get(0).is_some_and(|it| self.is_typed(&it, &ty.item())),
+            Value::Counted(it) => self.is_typed(it, ty.arg(0)),
+            Value::Cell(it) => self.is_typed(&it.value.borrow(), ty.arg(0)),
+            _ => false,
+        }
+    }
+
+    /// The default value of a type, written by hand or derived.
+    pub fn default_of(&mut self, ty: &Ty) -> Result<'a> {
+        if ty.is(TUPLE) {
+            let mut values = Vec::new();
+            for ty in &ty.args {
+                values.push(self.default_of(ty)?);
+            }
+            return Ok(if values.is_empty() {
+                Value::Unit
+            } else {
+                Value::tuple(values)
+            });
+        }
+        if ty.is(ARRAY) {
+            let count = ty
+                .arg(1)
+                .foreign()
+                .and_then(|it| it.parse().ok())
+                .unwrap_or(0);
+            let value = self.default_of(ty.arg(0))?;
+            let values = (0..count).map(|_| value.copy());
+            return Ok(Value::of_kind(Kind::Array, values));
+        }
+        if let Some(function) = self.index.functions(&ty.name, "default").first() {
+            let mut function = (*function).clone();
+            function.this = Some(Rc::new(ty.clone()));
+            return self.function(&function, Vec::new(), ty);
+        }
+        if let Some(item) = self.index.source.enumeration(&ty.name) {
+            let is_default = |it: &&syn::Variant| {
+                let mut attributes = it.attrs.iter();
+                attributes.any(|it| it.path().is_ident("default"))
+            };
+            let variant = item.variants.iter().find(is_default);
+            return Ok(variant.map_or(Value::Unknown, |variant| {
+                self.variant(ty.clone(), variant.ident.to_string(), Vec::new())
+            }));
+        }
+        if self.index.structure(&ty.name).is_none() {
+            let inside = ty.arg(0).clone();
+            return Ok(match ty.foreign() {
+                Some("Box" | "Wrapping" | "Reverse") => self.default_of(&inside)?,
+                Some("Rc" | "Arc") => Value::Counted(Rc::new(self.default_of(&inside)?)),
+                Some(name) => match native::cell_of(name) {
+                    Some(cell) if inside.is_any() => Value::cell(cell, Value::Default),
+                    Some(cell) => Value::cell(cell, self.default_of(&inside)?),
+                    None => native::default_of(name).unwrap_or(Value::Default),
+                },
+                None => Value::Default,
+            });
+        }
+        let mut fields = Vec::new();
+        for (name, field) in self.fields_of(ty, None) {
+            let ty = &field;
+            let value = self.deeper(&ANY, |machine| machine.default_of(ty))?;
+            fields.push((name, value));
+        }
+        Ok(Value::structure(ty.clone(), fields))
+    }
+}
+
+fn generic_name(it: &syn::GenericParam) -> Option<String> {
+    match it {
+        syn::GenericParam::Type(it) => Some(it.ident.to_string()),
+        syn::GenericParam::Const(it) => Some(it.ident.to_string()),
+        syn::GenericParam::Lifetime(_) => None,
+    }
+}
+
+/// The type that a `const N: usize` stands for.
+fn number_type(value: &Value) -> Ty {
+    match value {
+        Value::Bool(it) => Ty::new(&it.to_string(), Vec::new()),
+        _ => match value.whole() {
+            Some(it) => Ty::new(&it.to_string(), Vec::new()),
+            None => ANY.clone(),
+        },
+    }
+}
+
+/// The type of a value, as far as it can be seen.
+pub fn type_of(value: &Value) -> Ty {
+    let one = |name: &str| Ty::new(name, Vec::new());
+    match value {
+        Value::Place(place) => type_of(&place.read()),
+        Value::Bool(_) => one("bool"),
+        Value::Integer(_, whole) => one(whole.name()),
+        Value::Number(_, Float::F32) => one("f32"),
+        Value::Number(..) => one("f64"),
+        Value::Text(_) => one("String"),
+        Value::Char(_) => one("char"),
+        Value::Length(_) => one("Pixels"),
+        Value::Color(_) => one("Hsla"),
+        Value::Duration(_) => one("Duration"),
+        Value::Option(it) => {
+            let inside = it.as_ref().map_or(ANY.clone(), |it| type_of(it));
+            Ty::new("Option", vec![inside])
+        }
+        Value::List(list) => {
+            let name = match list.kind {
+                Kind::Array => ARRAY,
+                Kind::Set => "HashSet",
+                Kind::Sorted => "BTreeSet",
+                Kind::Heap => "BinaryHeap",
+                _ => "Vec",
+            };
+            let item = list.get(0).map_or(ANY.clone(), |it| type_of(&it));
+            Ty::new(name, vec![item])
+        }
+        Value::Tuple(values) => Ty::new(TUPLE, values.iter().map(type_of).collect()),
+        Value::Unit => one(TUPLE),
+        _ => value.ty().cloned().unwrap_or_default(),
+    }
+}
