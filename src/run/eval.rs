@@ -188,7 +188,13 @@ impl<'a> Machine<'a> {
             Expr::Group(it) => self.eval_as(&it.expr, at, want)?,
             Expr::RawAddr(it) => self.pointer_at(&it.expr, at, want)?,
             Expr::Reference(it) if want.is(POINTER) => self.pointer_at(&it.expr, at, want)?,
-            Expr::Reference(it) if it.mutability.is_some() => self.place(&it.expr, at)?,
+            Expr::Reference(it) if it.mutability.is_some() => match self.place(&it.expr, at)? {
+                // `&mut 3` is of something that nobody else has.
+                value if !is_place(&it.expr) && has_place(&value) => {
+                    Value::Place(Rc::new(Place::Slot(super::value::shared(value))))
+                }
+                value => value,
+            },
             Expr::Reference(it) => match self.eval_as(&it.expr, at, want)? {
                 // It is not one more that has it.
                 Value::Counted(_) if self.index.counts && is_place(&it.expr) => {
@@ -685,6 +691,16 @@ impl<'a> Machine<'a> {
                         Some(place) => place,
                         None => there.cloned().unwrap_or(Value::Unknown),
                     },
+                }
+            }
+            // Such as `Reverse`, that is not a `struct` of the code.
+            Value::Variant(it) => {
+                let Some(index) = it.fields.iter().position(|field| field.0 == name) else {
+                    return Ok(Value::Unknown);
+                };
+                match &it.fields[index].1 {
+                    value @ Value::Place(_) => value.clone(),
+                    value => base.place_of(index).unwrap_or_else(|| value.clone()),
                 }
             }
             Value::Range(_) if matches!(name, "start" | "end" | "last") => {

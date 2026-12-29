@@ -413,6 +413,31 @@ impl Source {
         }
     }
 
+    /// The type that is written where others have an alias of it, and the module it is in.
+    pub fn written_behind<'a>(
+        &'a self,
+        mut module: &'a Name,
+        mut ty: &'a Type,
+    ) -> (&'a Name, &'a Type) {
+        // An alias of itself doesn't compile, but it can be there while it is written.
+        for _ in 0..16 {
+            let Type::Path(path) = ty else { break };
+            let Some(name) = self.resolve(module, &segments(&path.path)) else {
+                break;
+            };
+            let alias = self.item(&name, |item| match item {
+                Item::Type(alias) if alias.ident == name.last()? => Some(&*alias.ty),
+                _ => None,
+            });
+            let home = self.modules.get_key_value(&name[..name.len() - 1]);
+            let (Some(alias), Some((home, _))) = (alias, home) else {
+                break;
+            };
+            (module, ty) = (home, alias);
+        }
+        (module, ty)
+    }
+
     pub fn item<'a, T>(
         &'a self,
         name: &[String],

@@ -113,6 +113,9 @@ impl<'a> Machine<'a> {
                 return found;
             }
         }
+        // `Bits::stamp`, where `Bits` is an `u128`.
+        let behind = self.foreign_behind(before, at);
+        let before = behind.as_slice().first().map_or(before, |it| &it[..]);
         // What an `impl<T> Trait for T` says of a type that is not of the code.
         if let [name] = before
             && let Some(mut constant) = self.index.constant(&vec![name.clone()], last)
@@ -135,6 +138,27 @@ impl<'a> Machine<'a> {
             return Target::Function(function);
         }
         native()
+    }
+
+    /// The name of the type of others that an alias of the code stands for.
+    fn foreign_behind(&self, path: &[String], at: &At<'a>) -> Option<Name> {
+        let source = &self.index.source;
+        let name = source.resolve(at.module, path)?;
+        let (last, home) = name.split_last()?;
+        let (home, _) = source.modules.get_key_value(home)?;
+        let alias = source.item(&name, |item| match item {
+            Item::Type(it) if it.ident == *last => Some(&*it.ty),
+            _ => None,
+        })?;
+        let (_, ty) = source.written_behind(home, alias);
+        let name = match ty {
+            syn::Type::Path(ty) => segments(&ty.path).pop()?,
+            syn::Type::Array(_) => ARRAY.to_owned(),
+            syn::Type::Slice(_) => SLICE.to_owned(),
+            syn::Type::Tuple(_) => TUPLE.to_owned(),
+            _ => return None,
+        };
+        Some(vec![name])
     }
 
     /// Something of a type, by its name.

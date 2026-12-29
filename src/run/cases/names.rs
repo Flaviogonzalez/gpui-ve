@@ -2,7 +2,8 @@
 
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     ffi::{CString, c_int, c_uchar},
     fmt::Write as _,
     hint,
@@ -41,6 +42,57 @@ impl Made for u8 {
     fn twice(&self) -> Self {
         self.wrapping_mul(2)
     }
+}
+
+type Bits = u128;
+type Row = [u8; 2];
+type Pairs = Vec<(u8, u8)>;
+
+/// Done for the names of types of others.
+trait Stamp: Sized {
+    const SIDE: u32;
+    fn stamp(text: &str) -> Self;
+    fn row(&self, index: u32) -> u8;
+}
+
+impl Stamp for Bits {
+    const SIDE: u32 = 16;
+
+    fn stamp(text: &str) -> Self {
+        text.bytes().fold(1, |all, it| all.wrapping_mul(0x13b) ^ Bits::from(it))
+    }
+
+    fn row(&self, index: u32) -> u8 {
+        self.rotate_right(index * u8::BITS) as u8
+    }
+}
+
+impl Stamp for Row {
+    const SIDE: u32 = 2;
+
+    fn stamp(text: &str) -> Self {
+        [text.len() as u8, 7]
+    }
+
+    fn row(&self, index: u32) -> u8 {
+        self[index as usize]
+    }
+}
+
+impl Stamp for Pairs {
+    const SIDE: u32 = 0;
+
+    fn stamp(text: &str) -> Self {
+        text.bytes().zip(1..).collect()
+    }
+
+    fn row(&self, index: u32) -> u8 {
+        self[index as usize].1
+    }
+}
+
+fn row_of<T: Stamp>(text: &str) -> (u8, u32) {
+    (T::stamp(text).row(1), T::SIDE)
 }
 
 /// It is called as a macro of the library is.
@@ -88,5 +140,26 @@ pub fn lines() -> Vec<String> {
 
     let none: Option<i32> = None;
     lines.push(format!("{} {}", none.map_or_default(|it| it as u8), std::cmp::max_by_key(-3, 2, |it: &i32| it.abs())));
+
+    let bits = Bits::stamp("seal");
+    let rows = (0..Bits::SIDE).map(|it| bits.row(it).count_ones()).collect::<Vec<_>>();
+    lines.push(format!("{bits} {rows:?} {} {}", Bits::row(&bits, 1), u128::SIDE));
+    lines.push(format!("{:?} {:?}", Row::stamp("one"), Row::stamp("one").row(1)));
+    lines.push(format!("{:?} {}", Pairs::stamp("ab"), Pairs::stamp("ab").row(1)));
+    lines.push(format!("{:?} {:?}", row_of::<Bits>("a"), row_of::<Row>("a")));
+
+    let mut last = Reverse((1, 2));
+    last.0.0 += 1;
+    let inside = &mut last;
+    inside.0.1 = 7;
+    lines.push(format!("{last:?}"));
+    std::mem::swap(&mut last.0.0, &mut 30);
+    lines.push(format!("{last:?}"));
+    last.0 = (5, 6);
+    let mut heap = BinaryHeap::from([last, Reverse((3, 1))]);
+    if let Some(mut least) = heap.peek_mut() {
+        least.0.0 += 10;
+    }
+    lines.push(format!("{:?}", heap.into_sorted_vec()));
     lines
 }
