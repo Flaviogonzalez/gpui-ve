@@ -11,7 +11,9 @@ use super::{
     index::{Constant, bare as bare_type, path_of},
     native,
     ty::{ANY, ARRAY, CALL, EACH, Float, POINTER, REFERENCE, SLICE, TUPLE, Ty, Whole},
-    value::{At, Fields, Function, Generics, Gone, Kind, Shared, Value, Values, Variant, shared},
+    value::{
+        At, Fields, Function, Generics, Gone, Kind, Range, Shared, Value, Values, Variant, shared,
+    },
     wait::{Body, Code, Task},
 };
 use crate::read::source::{Name, segments};
@@ -111,6 +113,9 @@ impl<'a> Machine<'a> {
                 return found;
             }
         }
+        // `Bits::stamp`, where `Bits` is an `u128`.
+        let behind = self.foreign_behind(before, at);
+        let before = behind.as_slice().first().map_or(before, |it| &it[..]);
         // What an `impl<T> Trait for T` says of a type that is not of the code.
         if let [name] = before
             && let Some(mut constant) = self.index.constant(&vec![name.clone()], last)
@@ -118,7 +123,42 @@ impl<'a> Machine<'a> {
             constant.this = Some(Rc::new(Ty::new(name, Vec::new())));
             return Target::Constant(constant);
         }
+        // Nor what an `impl Trait for String` does, except what every type can have.
+        let is_of_all = matches!(
+            last.as_str(),
+            "from" | "try_from" | "default" | "from_str" | "from_iter"
+        );
+        if let Some(name) = before.last().filter(|_| !is_of_all)
+            && let ty = Ty::new(name, Vec::new())
+            && let Some(function) = self.index.functions(&ty.name, last).first()
+            && function.sig.receiver().is_none()
+        {
+            let mut function = (*function).clone();
+            function.this = Some(Rc::new(ty));
+            return Target::Function(function);
+        }
         native()
+    }
+
+    /// The name of the type of others that an alias of the code stands for.
+    fn foreign_behind(&self, path: &[String], at: &At<'a>) -> Option<Name> {
+        let source = &self.index.source;
+        let name = source.resolve(at.module, path)?;
+        let (last, home) = name.split_last()?;
+        let (home, _) = source.modules.get_key_value(home)?;
+        let alias = source.item(&name, |item| match item {
+            Item::Type(it) if it.ident == *last => Some(&*it.ty),
+            _ => None,
+        })?;
+        let (_, ty) = source.written_behind(home, alias);
+        let name = match ty {
+            syn::Type::Path(ty) => segments(&ty.path).pop()?,
+            syn::Type::Array(_) => ARRAY.to_owned(),
+            syn::Type::Slice(_) => SLICE.to_owned(),
+            syn::Type::Tuple(_) => TUPLE.to_owned(),
+            _ => return None,
+        };
+        Some(vec![name])
     }
 
     /// Something of a type, by its name.
@@ -465,7 +505,16 @@ impl<'a> Machine<'a> {
                 let args = args.unwrap_or_else(|| want.held().args.clone());
                 Value::structure(Ty::new("PhantomData", args), Vec::new())
             }
-            Target::Native(path) => self.native_path(path),
+            Target::Native(mut path) => {
+                // `Table::MAX` is of what `Table` stands for.
+                let alias = self.alias(it, at);
+                if let Some(name) = alias.as_ref().and_then(Ty::foreign)
+                    && let Some(last) = path.pop()
+                {
+                    path = vec![name.to_owned(), last];
+                }
+                self.native_path(path)
+            }
         })
     }
 
@@ -652,7 +701,12 @@ impl<'a> Machine<'a> {
             return self.call(&function, arguments, want);
         }
         let path = self.whole_path(called, at);
-        match self.wanted_target(&path, at, want) {
+        // What a macro becomes is never something of the code with the same name.
+        let target = match called.path.leading_colon.is_some() && path.len() == 1 {
+            true => Target::Native(path),
+            false => self.wanted_target(&path, at, want),
+        };
+        match target {
             Target::Function(mut function) => {
                 if let Some(this) = self.written_type(called, at) {
                     function.this = Some(Rc::new(this));
@@ -770,7 +824,7 @@ impl<'a> Machine<'a> {
                 });
                 let given = given.unwrap_or_default();
                 let sized = Ty::new(ARRAY, given.clone());
-                let is_array = path.ends_with(&["array".into(), "from_fn".into()]);
+                let is_array = matches!(&path[..], [.., of, it] if of == "array" && matches!(&it[..], "from_fn" | "repeat"));
                 let want = if is_array && given.len() > 1 {
                     &sized
                 } else if path.ends_with(&["transmute".into()]) && given.len() > 1 {
@@ -787,6 +841,16 @@ impl<'a> Machine<'a> {
                     }
                     false => self.arguments(&it.args, at, &[inside])?,
                 };
+                // What is taken whole is of its name no more.
+                if let [.., of, name] = &path[..]
+                    && matches!(&of[..], "Rc" | "Arc")
+                    && matches!(&name[..], "try_unwrap" | "into_inner" | "unwrap_or_clone")
+                    && let Some(Expr::Path(given)) = it.args.first()
+                    && let Some(name) = given.path.get_ident()
+                    && let Some(slot) = at.slot(&name.to_string())
+                {
+                    *slot.borrow_mut() = Value::Unknown;
+                }
                 self.native_function(&path, arguments, &of, &given, want)
             }
         }
@@ -889,10 +953,10 @@ impl<'a> Machine<'a> {
         if let Some(own) = value.ty() {
             return Some(own.name == ty.name);
         }
-        let name = ty.held().foreign()?;
-        if self.is_own(&ty.name) {
+        if self.is_own(&ty.held().name) {
             return Some(false);
         }
+        let name = ty.held().foreign()?;
         Some(match &value {
             Value::Integer(_, Whole::Any) => match Whole::of(name) {
                 Some(Whole::I32) => true,
@@ -917,7 +981,20 @@ impl<'a> Machine<'a> {
             Value::Good(_) | Value::Error(_) => name == "Result",
             Value::Tuple(_) | Value::Unit => name == TUPLE,
             Value::List(list) => match list.kind {
-                Kind::Array => name == ARRAY || name == SLICE,
+                Kind::Array if name == ARRAY => {
+                    let length = ty.held().arg(1).foreign();
+                    let length = length.and_then(|it| it.parse::<usize>().ok());
+                    let item = ty.held().arg(0);
+                    return match (length, list.get(0)) {
+                        (Some(length), _) if length != list.len() => Some(false),
+                        // Its numbers can have been taken for others when nobody had said it.
+                        (_, Some(first)) if !item.is_any() => {
+                            self.is_of(&first, item).filter(|is_it| *is_it)
+                        }
+                        _ => Some(true),
+                    };
+                }
+                Kind::Array => name == SLICE,
                 Kind::Set => name == "HashSet",
                 Kind::Sorted => name == "BTreeSet",
                 _ => matches!(name, "Vec" | SLICE | "VecDeque" | "LinkedList"),
@@ -1048,7 +1125,9 @@ impl<'a> Machine<'a> {
         // What it had is not there, but its type can be known.
         let known;
         let want = match name.as_str() {
-            "unwrap_or_default" | "unwrap_or" | "unwrap_or_else" if want.is_any() => {
+            "unwrap_or_default" | "unwrap_or" | "unwrap_or_else" | "get_or_insert_default"
+                if want.is_any() =>
+            {
                 known = self.known(&it.receiver, at).arg(0).clone();
                 &known
             }
@@ -1081,6 +1160,21 @@ impl<'a> Machine<'a> {
 
     /// The type of an expression by how it is written, when what it is worth doesn't say it: a
     /// `None` is the same for all of them.
+    /// `None::<u8>`, or the `Err::<u8, String>` of a call.
+    fn said_of(&mut self, path: &'a syn::Path, at: &At<'a>) -> Ty {
+        let name = match path.segments.last() {
+            Some(it) if it.ident == "None" || it.ident == "Some" => "Option",
+            Some(it) if it.ident == "Ok" || it.ident == "Err" => "Result",
+            _ => return ANY.clone(),
+        };
+        match path.segments.last().map(|it| &it.arguments) {
+            Some(syn::PathArguments::AngleBracketed(given)) => {
+                Ty::new(name, self.turbofish(given, at))
+            }
+            _ => ANY.clone(),
+        }
+    }
+
     pub fn known(&mut self, expression: &'a Expr, at: &At<'a>) -> Ty {
         match bare(expression) {
             Expr::Unary(it) if matches!(it.op, syn::UnOp::Deref(_)) => self.known(&it.expr, at),
@@ -1116,7 +1210,7 @@ impl<'a> Machine<'a> {
                         },
                     }
                 }
-                None => ANY.clone(),
+                None => self.said_of(&it.path, at),
             },
             Expr::Field(it) => {
                 let base = self.known(&it.base, at);
@@ -1171,6 +1265,9 @@ impl<'a> Machine<'a> {
                                 Ty::new("Vec", given.unwrap_or_default().args)
                             }
                             [name] if name == "format" => Ty::new("String", Vec::new()),
+                            [.., name] if name == "Ok" || name == "Err" => {
+                                self.said_of(&called.path, at)
+                            }
                             [.., name] if name == "catch_unwind" => {
                                 let given = it.args.first().map(|it| self.known(it, at));
                                 Ty::new("Result", vec![given.unwrap_or_default()])
@@ -1269,6 +1366,7 @@ impl<'a> Machine<'a> {
             }
             let rest = self.maybe_rest(&it.rest, at)?;
             let made = native::structure(&path, &fields, &rest);
+            let made = made.or_else(|| native::gpui::range(&path, &fields));
             let ty = Ty::new(&path[path.len() - 1], Vec::new());
             return Ok(made.unwrap_or_else(|| Value::structure(ty, fields)));
         };
@@ -1689,6 +1787,14 @@ impl<'a> Machine<'a> {
                 }
                 value
             }
+            Value::Cell(cell) if cell.make.borrow().is_some() => {
+                if let Some((_, of)) = &mut *cell.make.borrow_mut()
+                    && of.is_any()
+                {
+                    *of = ty.arg(0).clone();
+                }
+                value
+            }
             Value::Cell(cell) => {
                 let inside = cell.value.borrow().clone();
                 if self.is_typed(&inside, ty.arg(0)) {
@@ -1718,6 +1824,7 @@ impl<'a> Machine<'a> {
             Value::List(list) if list.kind == Kind::Loose => true,
             Value::List(list) => list.get(0).is_some_and(|it| self.is_typed(&it, &ty.item())),
             Value::Counted(it) => self.is_typed(it, ty.arg(0)),
+            Value::Cell(it) if it.make.borrow().is_some() => true,
             Value::Cell(it) => self.is_typed(&it.value.borrow(), ty.arg(0)),
             Value::Task(it) => it.returns.borrow().is_any(),
             Value::Pointer(_, own) => own.arg(0).is_any(),
@@ -1766,12 +1873,38 @@ impl<'a> Machine<'a> {
         if self.index.structure(&ty.name).is_none() {
             let inside = ty.arg(0).clone();
             return Ok(match ty.foreign() {
-                Some("Box" | "Reverse") => self.default_of(&inside)?,
+                Some("Box" | "Pin" | "ManuallyDrop" | "AssertUnwindSafe") => {
+                    self.default_of(&inside)?
+                }
+                Some(name @ "Reverse") => {
+                    let inside = self.default_of(&inside)?;
+                    native::made(name, name, vec![("0".into(), inside)])
+                }
+                Some(name @ "Cow") => {
+                    let inside = self.default_of(&inside)?;
+                    native::made(name, "Owned", vec![("0".into(), inside)])
+                }
+                Some("Range") => {
+                    let end = self.default_of(&inside)?;
+                    Value::Range(Rc::new(Range {
+                        start: Some(end.clone()),
+                        end: Some(end),
+                        is_closed: false,
+                    }))
+                }
+                Some("RangeFull") => Value::Range(Rc::default()),
                 Some("Rc" | "Arc") => Value::Counted(Rc::new(self.default_of(&inside)?)),
                 Some(name) => match native::cell_of(name) {
                     Some(cell) if let Some(number) = native::atomic(cell) => {
                         let number = Ty::new(&number, Vec::new());
                         Value::cell(cell, self.default_of(&number)?)
+                    }
+                    Some("AtomicPtr") => {
+                        let ty = Ty::new(POINTER, vec![inside]);
+                        Value::cell("AtomicPtr", Value::pointer(0, ty))
+                    }
+                    Some(cell) if cell.starts_with("Once") => {
+                        Value::cell(cell, Value::Option(None))
                     }
                     Some(cell) if inside.is_any() => Value::cell(cell, Value::Default),
                     Some(cell) => Value::cell(cell, self.default_of(&inside)?),

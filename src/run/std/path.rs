@@ -1,4 +1,4 @@
-use std::{fs, io};
+use std::{fs, io, path::MAIN_SEPARATOR};
 
 impl PathBuf {
     pub fn exists(&self) -> bool {
@@ -36,4 +36,8 @@ impl PathBuf {
     pub fn canonicalize(&self) -> io::Result<PathBuf> {
         fs::canonicalize(self)
     }
+}
+
+pub fn is_separator(it: char) -> bool {
+    it == '/' || it == MAIN_SEPARATOR
 }

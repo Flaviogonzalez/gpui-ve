@@ -4,7 +4,7 @@
 //! Each file has a function that gives lines, so what is wrong can be told from the rest.
 
 // It is written as anyone could, and not as clippy would.
-#![allow(clippy::all, dead_code, unused, invalid_nan_comparisons)]
+#![allow(clippy::all, dead_code, deprecated, unused, invalid_nan_comparisons)]
 
 use super::{
     Runner,
@@ -16,17 +16,25 @@ use super::{
     value::Value,
 };
 
+/// What is of the whole process, as the hook of the panics, is only of one at a time.
+static COMPILED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 macro_rules! cases {
     ($($name:ident),+ $(,)?) => {
         $(mod $name;)+
         $(
             #[test]
             fn $name() {
-                compare(include_str!(concat!(stringify!($name), ".rs")), $name::lines());
+                let turn = COMPILED.lock().unwrap_or_else(|it| it.into_inner());
+                let lines = $name::lines();
+                drop(turn);
+                compare(include_str!(concat!(stringify!($name), ".rs")), lines);
             }
         )+
     };
 }
+
+mod library;
 
 cases!(
     any,
@@ -47,6 +55,7 @@ cases!(
     io,
     items,
     iterators,
+    names,
     later,
     loom,
     numbers,

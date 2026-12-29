@@ -127,10 +127,11 @@ impl<'a> Index<'a> {
     }
 
     fn add(&mut self, module: &'a Name, block: &'a syn::ItemImpl) {
-        let path = path_of(&block.self_ty);
-        let name = match (path, bare(&block.self_ty)) {
+        let (home, ty) = self.source.written_behind(module, bare(&block.self_ty));
+        let path = path_of(ty);
+        let name = match (path, bare(ty)) {
             (Some(ty), _) => {
-                let name = self.name(module, &segments(ty));
+                let name = self.name(home, &segments(ty));
                 // A type of another crate goes by its name.
                 name.unwrap_or_else(|| segments(ty).split_off(ty.segments.len() - 1))
             }
@@ -361,6 +362,10 @@ impl<'ast> Visit<'ast> for Counts {
             "weak_count",
             "try_unwrap",
             "make_mut",
+            "get_mut",
+            "into_inner",
+            "unwrap_or_clone",
+            "DropGuard",
             "Weak",
             "BufWriter",
             "LineWriter",

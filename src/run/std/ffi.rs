@@ -1,12 +1,20 @@
-use std::{borrow::Cow, error::Error, fmt, ops::Deref};
+use std::{
+    borrow::Cow,
+    error::Error,
+    fmt,
+    ops::{Deref, Index, RangeFrom},
+    str::FromStr,
+};
+
+pub use std::os::raw::*;
 
 /// Its bytes, without the last zero.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CString {
     inside: CStr,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CStr {
     bytes: Vec<u8>,
 }
@@ -23,6 +31,12 @@ pub struct IntoStringError {
 pub enum FromBytesWithNulError {
     InteriorNul { position: usize },
     NotNulTerminated,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FromVecWithNulError {
+    error_kind: FromBytesWithNulError,
+    bytes: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -59,6 +73,17 @@ impl CString {
         self.inside.to_bytes_with_nul()
     }
 
+    pub fn from_vec_with_nul(bytes: Vec<u8>) -> Result<CString, FromVecWithNulError> {
+        match CStr::from_bytes_with_nul(&bytes) {
+            Ok(it) => Ok(it.to_owned()),
+            Err(error_kind) => Err(FromVecWithNulError { error_kind, bytes }),
+        }
+    }
+
+    pub fn into_boxed_c_str(self) -> Box<CStr> {
+        self.inside
+    }
+
     pub fn into_string(self) -> Result<String, IntoStringError> {
         match String::from_utf8(self.inside.bytes.clone()) {
             Ok(text) => Ok(text),
@@ -84,6 +109,37 @@ impl AsRef<CStr> for CString {
 impl From<&CStr> for CString {
     fn from(it: &CStr) -> Self {
         it.to_owned()
+    }
+}
+
+impl PartialEq for CString {
+    fn eq(&self, other: &CString) -> bool {
+        self.to_bytes() == other.to_bytes()
+    }
+}
+
+/// And each one with the other.
+impl PartialEq for CStr {
+    fn eq(&self, other: &CStr) -> bool {
+        self.bytes.as_slice() == other.to_bytes()
+    }
+}
+
+impl FromStr for CString {
+    type Err = NulError;
+
+    fn from_str(text: &str) -> Result<CString, NulError> {
+        CString::new(text)
+    }
+}
+
+impl Index<RangeFrom<usize>> for CStr {
+    type Output = CStr;
+
+    fn index(&self, range: RangeFrom<usize>) -> &CStr {
+        &CStr {
+            bytes: self.bytes[range].to_vec(),
+        }
     }
 }
 
@@ -137,6 +193,14 @@ impl CStr {
 
     pub fn to_string_lossy(&self) -> Cow<'_, str> {
         String::from_utf8_lossy(&self.bytes)
+    }
+
+    pub fn into_c_string(self: Box<CStr>) -> CString {
+        CString { inside: self }
+    }
+
+    pub fn display(&self) -> String {
+        self.to_string_lossy().into_owned()
     }
 
     pub fn to_owned(&self) -> CString {
@@ -201,6 +265,22 @@ impl fmt::Display for FromBytesWithNulError {
     }
 }
 
+impl FromVecWithNulError {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl fmt::Display for FromVecWithNulError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error_kind, f)
+    }
+}
+
 impl fmt::Display for FromBytesUntilNulError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "data provided does not contain a nul")
@@ -208,6 +288,13 @@ impl fmt::Display for FromBytesUntilNulError {
 }
 
 impl Error for NulError {}
-impl Error for IntoStringError {}
+impl Error for FromVecWithNulError {}
+
+impl Error for IntoStringError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.inner.to_str().unwrap_err())
+    }
+}
+
 impl Error for FromBytesWithNulError {}
 impl Error for FromBytesUntilNulError {}

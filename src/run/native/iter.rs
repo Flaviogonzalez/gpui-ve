@@ -5,8 +5,8 @@ use std::{collections::VecDeque, rc::Rc};
 
 use crate::run::{
     eval::{Exit, Machine, Result, each_length},
-    ty::{ANY, EACH, Ty, Whole},
-    value::{Iter, Kind, Like, Place, Value, Values, item, shared},
+    ty::{ANY, EACH, Float, Ty, Whole},
+    value::{Iter, Kind, Like, List, Place, Value, Values, item, shared},
 };
 
 use super::{TRY, made, map, measure, whole, written};
@@ -161,7 +161,6 @@ impl<'a> Machine<'a> {
                 | Iter::StepBy(..)
                 | Iter::Enumerate(..)
                 | Iter::Zip(..)
-                | Iter::Own(_)
                 | Iter::Read(..)
         );
         if back && is_forward {
@@ -187,9 +186,15 @@ impl<'a> Machine<'a> {
                 let number = match (back, end) {
                     (true, Some(end)) => {
                         *end -= 1;
+                        if matches!(like, Like::Char) && *end == 0xdfff {
+                            *end = 0xd7ff;
+                        }
                         *end
                     }
                     _ => {
+                        if matches!(like, Like::Char) && *next == 0xd800 {
+                            *next = 0xe000;
+                        }
                         *next += *by;
                         *next - *by
                     }
@@ -371,6 +376,7 @@ impl<'a> Machine<'a> {
             },
             Iter::Cycle(all, now) => match self.ask(now, false)? {
                 Some(value) => Some(value),
+                None if self.left(all).1 == Some(0) => None,
                 None => {
                     *now = all.copy();
                     self.ask(now, false)?
@@ -394,7 +400,8 @@ impl<'a> Machine<'a> {
             }
             Iter::Read(from, part) => self.next_read(from, *part)?,
             Iter::Own(from) => {
-                let Some(function) = self.own_function(&from.read(), "next") else {
+                let next = if back { "next_back" } else { "next" };
+                let Some(function) = self.own_function(&from.read(), next) else {
                     return Ok(None);
                 };
                 match self.function(&function, vec![from.clone()], &ANY)?.read() {
@@ -405,7 +412,6 @@ impl<'a> Machine<'a> {
         })
     }
 
-    /// How many are left, at least and at most.
     /// What a function that can stop gives when it doesn't, before it is called at all.
     fn goes_on(&mut self, by: &Value<'a>, value: Value<'a>, want: &Ty) -> Value<'a> {
         let ends = match by {
@@ -428,6 +434,15 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn says_its_size(&self, iter: &Value<'a>) -> bool {
+        let Value::Iter(iter) = iter else {
+            return false;
+        };
+        let iter = iter.borrow();
+        matches!(&*iter, Iter::Own(own) if self.own_function(&own.read(), "size_hint").is_some())
+    }
+
+    /// How many are left, at least and at most.
     fn left(&self, iter: &Value<'a>) -> (usize, Option<usize>) {
         let Value::Iter(iter) = iter else {
             return (0, None);
@@ -440,9 +455,14 @@ impl<'a> Machine<'a> {
         };
         match &*iter.borrow() {
             Iter::Items(items) => (items.len(), Some(items.len())),
-            Iter::Numbers { next, end, .. } => match end {
+            Iter::Numbers {
+                next, end, like, ..
+            } => match end {
                 Some(end) => {
-                    let count = usize::try_from(end - next).unwrap_or(0);
+                    // The numbers between them are not letters.
+                    let gap = matches!(like, Like::Char) && *next < 0xd800 && *end > 0xdfff;
+                    let count = end - next - if gap { 0x800 } else { 0 };
+                    let count = usize::try_from(count).unwrap_or(0);
                     (count, Some(count))
                 }
                 None => (usize::MAX, None),
@@ -490,6 +510,11 @@ impl<'a> Machine<'a> {
             | Iter::MapWhile(from, _)
             | Iter::Scan(from, ..) => (0, self.left(from).1),
             Iter::Repeat(_) | Iter::Calls(_) => (usize::MAX, None),
+            Iter::Cycle(all, _) => match self.left(all) {
+                (0, Some(0)) => (0, Some(0)),
+                (0, _) => (0, None),
+                _ => (usize::MAX, None),
+            },
             _ => (0, None),
         }
     }
@@ -558,17 +583,21 @@ impl<'a> Machine<'a> {
         };
         Ok(match name {
             "" => Value::of_kind(Kind::Loose, values),
-            "String" | "SharedString" | "str" => whole(&values),
+            "String" | "SharedString" | "str" => {
+                let values: Vec<_> = values.iter().map(Value::open).collect();
+                whole(&values)
+            }
+            "OsString" => {
+                let texts = values.iter().map(super::text_of);
+                Value::text_as(texts.collect::<String>(), "OsString")
+            }
             "PathBuf" => {
                 let parts = values.iter().map(written::path_text);
                 written::path(parts.collect::<std::path::PathBuf>())
             }
             "HashSet" => set(self, Kind::Set)?,
             "BTreeSet" => set(self, Kind::Sorted)?,
-            "BinaryHeap" => match self.sorted(values, false, None)? {
-                Some(values) => Value::of_kind(Kind::Heap, values),
-                None => Value::Unknown,
-            },
+            "BinaryHeap" => self.heap(values)?,
             "VecDeque" | "LinkedList" => {
                 Value::of_kind(Kind::of(name).unwrap_or(Kind::Vec), values)
             }
@@ -687,7 +716,18 @@ impl<'a> Machine<'a> {
                     None => self.next(&inside)?,
                 };
                 *state.borrow_mut() = Iter::Peek(inside, Some(found.clone()));
-                Value::option(found)
+                match found {
+                    // What it is can be changed, before it is asked for.
+                    Some(found) if name == "peek_mut" => {
+                        let slot = shared(found);
+                        let place = Value::Place(Rc::new(Place::Slot(slot)));
+                        if let Iter::Peek(_, peeked) = &mut *state.borrow_mut() {
+                            *peeked = Some(Some(place.clone()));
+                        }
+                        Value::some(place)
+                    }
+                    found => Value::option(found),
+                }
             }
             ("next_if" | "next_if_eq", [by]) => {
                 let peeked = self.iter_method(from.clone(), "peek", &[], &ANY, &ANY)?;
@@ -703,9 +743,57 @@ impl<'a> Machine<'a> {
                     false => Value::Option(None),
                 }
             }
+            // It is only taken when what is made of it is right.
+            ("next_if_map" | "next_if_map_mut", [by]) => {
+                let is_place = name.ends_with("mut");
+                let peek = if is_place { "peek_mut" } else { "peek" };
+                let peeked = self.iter_method(from.clone(), peek, &[], &ANY, &ANY)?;
+                let Some(Value::Option(Some(peeked))) = peeked else {
+                    return Ok(Some(Value::Option(None)));
+                };
+                match self.call(by, vec![(*peeked).clone()], &ANY)?.read() {
+                    Value::Good(it) | Value::Option(Some(it)) => {
+                        self.next(&from)?;
+                        Value::Option(Some(it))
+                    }
+                    _ => Value::Option(None),
+                }
+            }
+            // From here on it goes through what the slice changes.
+            ("as_mut_slice", []) => {
+                let values = self.values(&from)?.unwrap_or_default();
+                let list = List::new(Kind::Vec, values.iter().map(Value::read).collect());
+                let all: Vec<_> = (0..list.len()).map(|index| item(&list, index)).collect();
+                if let Value::Iter(iter) = &from {
+                    *iter.borrow_mut() = Iter::Items(all.iter().cloned().collect());
+                }
+                Value::of_kind(Kind::View, all)
+            }
+            ("as_slice" | "into_slice", []) => {
+                let values = self.values(&from.copy())?.unwrap_or_default();
+                match name {
+                    // Those of an `iter_mut` can still be changed.
+                    "into_slice" => Value::of_kind(Kind::View, values),
+                    _ => Value::list(values.iter().map(Value::read)),
+                }
+            }
             ("collect", []) => {
                 let ty = if generic.is_any() { want } else { generic };
                 self.collected(&from, ty)?
+            }
+            ("len" | "size_hint", []) if self.says_its_size(&from) => {
+                let Value::Iter(state) = &from else {
+                    return Ok(None);
+                };
+                let own = match &*state.borrow() {
+                    Iter::Own(own) => own.clone(),
+                    _ => return Ok(None),
+                };
+                let hint = self.own_method(&own, "size_hint", &[])?;
+                match name {
+                    "len" => hint.and_then(|it| it.part(0)).unwrap_or(Value::Unknown),
+                    _ => hint.unwrap_or(Value::Unknown),
+                }
             }
             ("len", []) => Value::size(self.left(&from).0),
             ("size_hint", []) => {
@@ -793,10 +881,10 @@ impl<'a> Machine<'a> {
                 }
                 whole
             }
-            ("try_fold", [start, by]) => {
+            ("try_fold" | "try_rfold", [start, by]) => {
                 let mut whole = start.clone();
                 let mut last = self.goes_on(by, whole.clone(), want);
-                while let Some(value) = self.next(&from)? {
+                while let Some(value) = self.ask(&from, name == "try_rfold")? {
                     last = self.call(by, vec![whole, value], &ANY)?.read();
                     match &last {
                         Value::Option(Some(it)) | Value::Good(it) => whole = (**it).clone(),
@@ -863,6 +951,11 @@ impl<'a> Machine<'a> {
                     Some(first) => self.typed(first.open(), ty)?,
                     None => {
                         let start = if name == "sum" { 0 } else { 1 };
+                        if let Some(float) = Float::of(ty.foreign().unwrap_or_default()) {
+                            // Rust starts from a zero that adds nothing to any other.
+                            let start = if name == "sum" { -0. } else { 1. };
+                            return Ok(Some(Value::Number(start, float)));
+                        }
                         return self.typed(Value::Integer(start, Whole::Any), ty).map(Some);
                     }
                 };
@@ -921,13 +1014,24 @@ impl<'a> Machine<'a> {
                 let other = Value::list(self.values(other)?.unwrap_or_default());
                 return self.any_method(&one, name, &[other], &ANY);
             }
-            ("is_sorted", []) => {
-                let values = self.values(&from)?.unwrap_or_default();
+            ("is_sorted", []) | ("is_sorted_by" | "is_sorted_by_key", [_]) => {
+                let mut values = self.values(&from)?.unwrap_or_default();
+                if name.ends_with("key") {
+                    for value in &mut values {
+                        *value = self.call(&given[0], vec![value.clone()], &ANY)?;
+                    }
+                }
                 for pair in values.windows(2) {
-                    if self
-                        .compare(&pair[0], &pair[1])?
-                        .is_none_or(|it| it.is_gt())
-                    {
+                    let is_right = match name {
+                        "is_sorted_by" => {
+                            self.call(&given[0], pair.to_vec(), &ANY)?.truth() == Some(true)
+                        }
+                        _ => {
+                            let order = self.compare(&pair[0], &pair[1])?;
+                            order.is_some_and(|it| it.is_le())
+                        }
+                    };
+                    if !is_right {
                         return Ok(Some(Value::Bool(false)));
                     }
                 }

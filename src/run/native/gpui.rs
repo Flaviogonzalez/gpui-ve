@@ -8,7 +8,7 @@ use crate::{
     run::{
         eval::{Machine, Result},
         ty::{ANY, Ty},
-        value::{Element, Function, Hsla, Shared, Value, Values, shared},
+        value::{Element, Function, Hsla, Range, Shared, Value, Values, shared},
     },
 };
 
@@ -422,6 +422,26 @@ impl<'a> Machine<'a> {
 }
 
 /// A `struct` of GPUI that is known here as something else.
+/// `RangeFrom { start }` and the others, which are the same as how they are written short.
+pub fn range<'a>(path: &[String], fields: &[(String, Value<'a>)]) -> Option<Value<'a>> {
+    let name = path.last()?;
+    let is_range = matches!(
+        &name[..],
+        "Range" | "RangeFrom" | "RangeTo" | "RangeInclusive" | "RangeToInclusive"
+    );
+    let end = |names: [&str; 2]| {
+        let field = fields.iter().find(|it| names.contains(&&it.0[..]));
+        field.map(|it| it.1.clone())
+    };
+    is_range.then(|| {
+        Value::Range(Rc::new(Range {
+            start: end(["start", ""]),
+            end: end(["end", "last"]),
+            is_closed: name.ends_with("Inclusive"),
+        }))
+    })
+}
+
 pub fn structure<'a>(
     path: &[String],
     fields: &[(String, Value<'a>)],

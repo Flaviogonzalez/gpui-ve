@@ -13,6 +13,22 @@ pub fn bytes<'a>(text: &str) -> impl Iterator<Item = Value<'a>> {
     bytes.map(|it| Value::Integer(it.into(), Whole::U8))
 }
 
+/// `try_reserve`, that only fails with more than what there can be.
+pub fn reserved<'a>(size: usize, more: &Value<'a>) -> Value<'a> {
+    let most = isize::MAX as usize;
+    let whole = more.count().and_then(|more| size.checked_add(more));
+    if whole.is_some_and(|it| it <= most) {
+        return Value::good(Value::Unit);
+    }
+    let text = "memory allocation failed because the computed capacity exceeded the \
+                collection's maximum";
+    Value::error(super::format::fault(
+        "TryReserveError",
+        "CapacityOverflow",
+        text,
+    ))
+}
+
 pub fn char_method<'a>(char: char, name: &str, given: &[Value<'a>]) -> Option<Value<'a>> {
     let base = given.first().and_then(Value::whole).unwrap_or(10);
     let base = u32::try_from(base).ok().filter(|it| (2..=36).contains(it));
@@ -123,16 +139,18 @@ impl<'a> Machine<'a> {
             ("as_bytes" | "into_bytes" | "to_vec", []) => Value::list(bytes(text)),
             ("bytes", []) => Value::items(bytes(text)),
             ("chars", []) => chars(),
-            ("char_indices", []) => {
-                let all = text.char_indices();
-                Value::items(
-                    all.map(|(at, char)| Value::tuple([Value::size(at), Value::Char(char)])),
-                )
-            }
             ("trim", []) => Value::str(text.trim()),
             ("trim_start", []) => Value::str(text.trim_start()),
             ("trim_end", []) => Value::str(text.trim_end()),
             ("trim_ascii", []) => Value::str(text.trim_ascii()),
+            ("trim_ascii_start", []) => Value::str(text.trim_ascii_start()),
+            ("trim_ascii_end", []) => Value::str(text.trim_ascii_end()),
+            ("floor_char_boundary", [at]) => {
+                Value::size(text.floor_char_boundary(at.count().unwrap_or(0)))
+            }
+            ("ceil_char_boundary", [at]) => {
+                Value::size(text.ceil_char_boundary(at.count().unwrap_or(0)))
+            }
             ("to_uppercase", []) => Value::text(text.to_uppercase()),
             ("to_lowercase", []) => Value::text(text.to_lowercase()),
             ("to_ascii_uppercase", []) => Value::text(text.to_ascii_uppercase()),
@@ -149,9 +167,8 @@ impl<'a> Machine<'a> {
                 Value::items(units.map(|it| Value::Integer(it.into(), Whole::U16)))
             }
             ("lines", []) => list(text.lines().collect()),
-            ("split_whitespace" | "split_ascii_whitespace", []) => {
-                list(text.split_whitespace().collect())
-            }
+            ("split_whitespace", []) => list(text.split_whitespace().collect()),
+            ("split_ascii_whitespace", []) => list(text.split_ascii_whitespace().collect()),
             ("repeat", [times]) => {
                 Value::text(text.repeat(times.count().unwrap_or(0).min(ENDLESS)))
             }
@@ -159,7 +176,7 @@ impl<'a> Machine<'a> {
                 Value::Bool(at.count().is_some_and(|at| text.is_char_boundary(at)))
             }
             ("get", [range]) => {
-                let Value::Range(range) = range.open() else {
+                let Some(range) = super::range_of(range) else {
                     return Ok(None);
                 };
                 let bounds = bounds(&range, text.len());
@@ -177,6 +194,13 @@ impl<'a> Machine<'a> {
                 )
             }
             ("concat", []) => Value::text(text),
+            ("leak", []) => Value::text(text),
+            ("into_boxed_bytes", []) => Value::list(bytes(text)),
+            ("get_mut" | "split_at_mut" | "split_at_mut_checked", _) => {
+                return self.text_method(text, &name.replace("_mut", ""), given, want);
+            }
+            ("reserve" | "reserve_exact" | "shrink_to" | "shrink_to_fit", _) => Value::Unit,
+            ("try_reserve" | "try_reserve_exact", [more]) => reserved(text.len(), more),
             ("strip_prefix" | "trim_start_matches" | "starts_with", [what]) => {
                 let mut end = 0;
                 let mut is_there = false;
@@ -275,7 +299,8 @@ impl<'a> Machine<'a> {
                 }))
             }
             (
-                "split" | "rsplit" | "split_terminator" | "split_inclusive" | "splitn" | "rsplitn",
+                "split" | "rsplit" | "split_terminator" | "rsplit_terminator" | "split_inclusive"
+                | "splitn" | "rsplitn",
                 [.., what],
             ) => {
                 let mut found = self.matches(text, what)?;
@@ -297,7 +322,7 @@ impl<'a> Machine<'a> {
                     parts.push(&text[start..end]);
                     start = next;
                 }
-                let ends_there = matches!(name, "split_terminator" | "split_inclusive");
+                let ends_there = name.ends_with("terminator") || name == "split_inclusive";
                 if !ends_there || start < text.len() {
                     parts.push(&text[start..]);
                 }
@@ -324,6 +349,31 @@ impl<'a> Machine<'a> {
         }))
     }
 
+    /// The parts of a text that can be changed.
+    fn places_in(
+        &mut self,
+        place: &Rc<Place<'a>>,
+        text: &str,
+        name: &str,
+        at: &Value<'a>,
+    ) -> Result<'a, Option<Value<'a>>> {
+        let part = |start, end| Value::Place(Rc::new(Place::Text(place.clone(), start, end)));
+        if let Some(range) = super::range_of(at) {
+            let bounds = bounds(&range, text.len());
+            let bounds = bounds.filter(|(start, end)| text.get(*start..*end).is_some());
+            return Ok(Some(Value::option(
+                bounds.map(|(start, end)| part(start, end)),
+            )));
+        }
+        let at = at.count().filter(|at| text.is_char_boundary(*at));
+        let parts = at.map(|at| Value::tuple([part(0, at), part(at, text.len())]));
+        match (name, parts) {
+            ("split_at_mut", None) => Err(Exit::Stop("it goes out of a text".into())),
+            ("split_at_mut", parts) => Ok(parts),
+            (_, parts) => Ok(Some(Value::option(parts))),
+        }
+    }
+
     /// What changes a text where it is.
     pub fn change_text(
         &mut self,
@@ -332,6 +382,13 @@ impl<'a> Machine<'a> {
         name: &str,
         given: &[Value<'a>],
     ) -> Result<'a, Option<Value<'a>>> {
+        let name = match (name, given.is_empty()) {
+            ("get_mut" | "split_at_mut" | "split_at_mut_checked", false) => {
+                return self.places_in(place, text, name, &given[0]);
+            }
+            ("as_mut_str" | "as_mut", true) => return Ok(Some(Value::Place(place.clone()))),
+            (name, _) => name,
+        };
         let mut text = text.to_owned();
         let out = || Exit::Stop("it goes out of a text".into());
         let at = given.first().and_then(Value::count);
@@ -402,7 +459,7 @@ impl<'a> Machine<'a> {
                 Value::Unit
             }
             ("drain" | "replace_range", [range, ..]) => {
-                let Value::Range(range) = range.open() else {
+                let Some(range) = super::range_of(range) else {
                     return Ok(None);
                 };
                 let bounds = bounds(&range, text.len());
@@ -424,7 +481,16 @@ impl<'a> Machine<'a> {
                 text.make_ascii_lowercase();
                 Value::Unit
             }
-            ("reserve" | "shrink_to_fit", _) => Value::Unit,
+            ("extend_from_within", [range]) => {
+                let Some(range) = super::range_of(range) else {
+                    return Ok(None);
+                };
+                let bounds = bounds(&range, text.len());
+                let more = bounds.and_then(|(start, end)| text.get(start..end));
+                let more = more.ok_or_else(out)?.to_owned();
+                text += &more;
+                Value::Unit
+            }
             _ => return Ok(None),
         };
         place.write(Value::text(text));
@@ -440,7 +506,7 @@ impl<'a> Machine<'a> {
             return self.function(&function, vec![Value::text(text)], want);
         }
         if let Some(whole) = super::number::not_zero_in(ty) {
-            let read = super::number::from_radix(text, 10, whole);
+            let read = super::whole::read(text, 10, whole);
             return Ok(super::number::never_zero(read, true));
         }
         let name = ty.foreign().unwrap_or_default();
@@ -453,20 +519,24 @@ impl<'a> Machine<'a> {
         };
         Ok(match name {
             "String" | "SharedString" => Value::good(Value::text(text)),
+            "OsString" => Value::good(Value::text_as(text, "OsString")),
             "PathBuf" => Value::good(super::written::path(text)),
             "bool" => or(
                 text.parse().ok().map(Value::Bool),
                 "ParseBoolError",
                 "provided string was not `true` or `false`",
             ),
-            "char" => or(
-                text.parse().ok().map(Value::Char),
-                "CharTryFromError",
-                match text.is_empty() {
-                    true => "cannot parse char from empty string",
-                    false => "too many characters in string",
-                },
-            ),
+            "char" => match text.parse() {
+                Ok(it) => Value::good(Value::Char(it)),
+                Err(error) => {
+                    let kind = if text.is_empty() {
+                        "EmptyString"
+                    } else {
+                        "TooManyChars"
+                    };
+                    Value::error(fault("ParseCharError", kind, &error.to_string()))
+                }
+            },
             "" => {
                 let whole = text.parse().ok().map(|it| Value::Integer(it, Whole::Any));
                 let number = || text.parse().ok().map(Value::float);

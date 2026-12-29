@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use crate::run::{
-    eval::{Machine, Result, settle},
+    call::type_of,
+    eval::{Machine, Result, negated, settle},
     ty::{ANY, Ty},
-    value::{Cell, Lock, Place, Value, shared},
+    value::{Cell, Kind, Lock, Place, Value, item, shared},
 };
 
 /// The types that are known as a [`Cell`].
@@ -43,7 +44,8 @@ pub fn is_around(name: &str) -> bool {
 
 /// The type of the number of an atomic, such as `u32`.
 pub fn atomic(ty: &str) -> Option<String> {
-    Some(ty.strip_prefix("Atomic")?.to_lowercase())
+    let number = ty.strip_prefix("Atomic").filter(|it| *it != "Ptr");
+    number.map(str::to_lowercase)
 }
 
 impl<'a> Machine<'a> {
@@ -145,6 +147,20 @@ impl<'a> Machine<'a> {
                 Some(value),
             ) => value,
             ("unwrap_or", [other], None) => other.clone(),
+            ("map_or_default", [by], None) => {
+                let ty = match by {
+                    _ if !want.is_any() => want.clone(),
+                    Value::Closure(it) => {
+                        let code: &'a syn::ExprClosure = it.code;
+                        match &code.output {
+                            syn::ReturnType::Type(_, ty) => self.ty(ty, &it.at),
+                            syn::ReturnType::Default => self.known(&code.body, &it.at),
+                        }
+                    }
+                    _ => ANY.clone(),
+                };
+                self.default_of(&ty)?
+            }
             ("unwrap_or_default", [], None) => match want.is_any() {
                 true => Value::Default,
                 false => self.default_of(want)?,
@@ -162,7 +178,9 @@ impl<'a> Machine<'a> {
                 settle(value, other)
             }
             ("map_or", [other, _], None) => other.clone(),
-            ("map_or_else", [_, by], Some(value)) => self.call(by, vec![value], want)?,
+            ("map_or_default", [by], Some(value)) | ("map_or_else", [_, by], Some(value)) => {
+                self.call(by, vec![value], want)?
+            }
             ("is_some_and" | "is_ok_and" | "is_none_or", [by], Some(value)) => {
                 self.call(by, vec![value], &ANY)?
             }
@@ -179,7 +197,9 @@ impl<'a> Machine<'a> {
             }
             ("map_err" | "inspect" | "inspect_err", ..) => this.clone(),
             ("copied" | "cloned", [], Some(value)) => like(self.cloned(&value)),
-            ("iter" | "into_iter" | "iter_mut" | "as_slice", [], value) => Value::items(value),
+            ("iter" | "into_iter" | "iter_mut", [], value) => Value::items(value),
+            ("as_slice" | "as_mut_slice", [], value) => Value::list(value),
+            ("as_pin_ref" | "as_pin_mut", [], _) => this.clone(),
             _ => return Ok(None),
         }))
     }
@@ -200,6 +220,7 @@ impl<'a> Machine<'a> {
         this: &Value<'a>,
         name: &str,
         given: &[Value<'a>],
+        want: &Ty,
     ) -> Result<'a, Option<Value<'a>>> {
         let there = || {
             Value::Place(place.clone())
@@ -208,13 +229,14 @@ impl<'a> Machine<'a> {
         };
         let is_some = matches!(this, Value::Option(Some(_)) | Value::Good(_));
         Ok(Some(match (name, given) {
-            ("as_mut" | "as_deref_mut", []) => match this {
+            ("as_mut" | "as_deref_mut" | "as_pin_mut", []) => match this {
                 Value::Error(_) => Value::error(there()),
                 Value::Good(_) => Value::good(there()),
                 _ if is_some => Value::some(there()),
                 _ => Value::Option(None),
             },
             ("iter_mut", []) => Value::items(is_some.then(there)),
+            ("as_mut_slice", []) => Value::of_kind(Kind::View, is_some.then(there)),
             ("take", []) => {
                 place.write(Value::Option(None));
                 match this {
@@ -247,7 +269,7 @@ impl<'a> Machine<'a> {
                     let value = match (name, given) {
                         ("get_or_insert", [value]) => value.clone(),
                         ("get_or_insert_with", [by]) => self.call(by, Vec::new(), &ANY)?,
-                        _ => Value::Default,
+                        _ => self.default_of(want)?,
                     };
                     place.write(Value::some(value));
                 }
@@ -260,8 +282,9 @@ impl<'a> Machine<'a> {
     /// Makes what a lazy one has, if nobody had asked for it.
     pub fn made(&mut self, cell: &Rc<Cell<'a>>) -> Result<'a> {
         let make = cell.make.borrow_mut().take();
-        if let Some(make) = make {
-            let value = self.call(&make, Vec::new(), &ANY)?;
+        if let Some((make, ty)) = make {
+            let value = self.call(&make, Vec::new(), &ty)?;
+            let value = self.typed(value, &ty)?;
             *cell.value.borrow_mut() = value;
         }
         let value = cell.value.borrow().clone();
@@ -276,6 +299,7 @@ impl<'a> Machine<'a> {
         want: &Ty,
     ) -> Result<'a, Option<Value<'a>>> {
         let now = self.made(cell)?;
+        let now = if cell.is_over { now.read() } else { now };
         // A lazy one has nothing of its own.
         if cell.ty.starts_with("Lazy") {
             return Ok(None);
@@ -317,10 +341,33 @@ impl<'a> Machine<'a> {
         let guard = |value: Value<'a>| if is_lock { Value::good(value) } else { value };
         let put = |value: Value<'a>| {
             let value = settle(value, &now);
-            *cell.value.borrow_mut() = value;
+            match cell.is_over {
+                true => Place::Slot(cell.value.clone()).write(value),
+                false => *cell.value.borrow_mut() = value,
+            }
         };
         if is_atomic {
             self.glance()?;
+            // What it has is a pointer, also when a `&mut` is given.
+            let is_pointer = cell.ty == "AtomicPtr";
+            let mut given = given.to_vec();
+            if is_pointer && let Some(count) = given.len().checked_sub(1) {
+                let ty = type_of(&now);
+                for it in &mut given[..count] {
+                    if let Value::Place(_) = it {
+                        *it = self.pointer_to(it, &ty);
+                    }
+                }
+                if let Some(name @ ("wrapping_add" | "wrapping_sub")) = match name {
+                    "fetch_ptr_add" => Some("wrapping_add"),
+                    "fetch_ptr_sub" => Some("wrapping_sub"),
+                    _ => None,
+                } {
+                    put(self.method(now.clone(), name, given[..1].to_vec(), &ANY, &ANY)?);
+                    return Ok(Some(now));
+                }
+            }
+            let given = &given[..];
             let operation = match name {
                 "fetch_add" => "wrapping_add",
                 "fetch_sub" => "wrapping_sub",
@@ -329,21 +376,25 @@ impl<'a> Machine<'a> {
                 "fetch_and" => "bitand",
                 "fetch_or" => "bitor",
                 "fetch_xor" => "bitxor",
+                "fetch_nand" => "nand",
                 _ => "",
             };
             if let ([by, ..], false) = (given, operation.is_empty()) {
                 let new = match operation.starts_with("bit") {
                     true => super::number::arithmetic(operation, &now, by),
-                    false => {
-                        super::number::number_method(&now, operation, std::slice::from_ref(by))
-                            .unwrap_or(Value::Unknown)
+                    _ if name == "fetch_nand" => {
+                        negated("not", super::number::arithmetic("bitand", &now, by))
                     }
+                    false => super::number::whole_method(&now, operation, std::slice::from_ref(by))
+                        .and_then(|it| it.ok())
+                        .unwrap_or(Value::Unknown),
                 };
                 put(new);
                 return Ok(Some(now));
             }
             return Ok(Some(match (name, given) {
                 ("load", _) | ("into_inner", []) => now,
+                ("get_mut", []) => place(),
                 ("store", [value, _]) => {
                     put(value.clone());
                     Value::Unit
@@ -361,6 +412,14 @@ impl<'a> Machine<'a> {
                         _ => Value::error(now),
                     }
                 }
+                ("fetch_not", [_]) => {
+                    put(negated("not", now.clone()));
+                    now
+                }
+                ("update", [_, _, by]) => {
+                    put(self.call(by, vec![now.clone()], &ANY)?.read());
+                    now
+                }
                 ("fetch_update" | "try_update", [_, _, by]) => {
                     match self.call(by, vec![now.clone()], &ANY)?.read() {
                         Value::Option(Some(value)) => {
@@ -375,9 +434,11 @@ impl<'a> Machine<'a> {
         }
         Ok(Some(match (name, given) {
             ("get", []) if is_once => now,
+            // Nobody else could give it a value while this one waits.
+            ("wait", []) if is_once => return self.option_method(&now, "unwrap", &[], want),
             ("get_mut", []) if is_once => {
                 let slot = Rc::new(Place::Slot(cell.value.clone()));
-                return self.change_option(&slot, &now, "as_mut", &[]);
+                return self.change_option(&slot, &now, "as_mut", &[], &ANY);
             }
             ("take", []) if is_once => {
                 *cell.value.borrow_mut() = Value::Option(None);
@@ -416,13 +477,28 @@ impl<'a> Machine<'a> {
                 now
             }
             ("take", []) => {
-                put(Value::Default);
+                put(super::emptied(&now));
                 now
             }
             ("update", [by]) => {
-                let value = self.call(by, vec![now], &ANY)?;
-                *cell.value.borrow_mut() = value;
+                put(self.call(by, vec![now.clone()], &ANY)?);
                 Value::Unit
+            }
+            ("replace_with", [by]) => {
+                put(self.call(by, vec![place()], &ANY)?);
+                now
+            }
+            ("as_slice_of_cells" | "as_array_of_cells", []) => {
+                let Value::List(list) = &now else {
+                    return Ok(None);
+                };
+                let kind = if list.kind == Kind::Array {
+                    Kind::Array
+                } else {
+                    Kind::Vec
+                };
+                let cells = (0..list.len()).map(|index| over("Cell", &item(list, index)));
+                Value::of_kind(kind, cells)
             }
             ("swap", [other]) => {
                 if let Value::Cell(other) = other.read() {
@@ -445,12 +521,28 @@ impl<'a> Machine<'a> {
     }
 }
 
+/// A cell that is where something already was.
+pub fn over<'a>(ty: &'static str, place: &Value<'a>) -> Value<'a> {
+    let value = match place {
+        Value::Place(it) if let Place::Slot(slot) = &**it => slot.clone(),
+        _ => shared(place.clone()),
+    };
+    Value::Cell(Rc::new(Cell {
+        ty,
+        value,
+        make: Default::default(),
+        is_over: true,
+        lock: Lock::default(),
+    }))
+}
+
 /// One that makes its value later.
-pub fn lazy<'a>(ty: &'static str, make: Value<'a>) -> Value<'a> {
+pub fn lazy<'a>(ty: &'static str, make: Value<'a>, of: &Ty) -> Value<'a> {
     Value::Cell(Rc::new(Cell {
         ty,
         value: shared(Value::Unknown),
-        make: std::cell::RefCell::new(Some(make)),
+        make: std::cell::RefCell::new(Some((make, of.clone()))),
+        is_over: false,
         lock: Lock::default(),
     }))
 }

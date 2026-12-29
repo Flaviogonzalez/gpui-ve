@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::run::{
-    ty::Ty,
+    ty::{Ty, Whole},
     value::{Gone, Place, Value, Variant},
 };
 
@@ -72,6 +72,9 @@ pub fn os_method<'a>(text: &str, name: &str) -> Option<Value<'a>> {
         "to_os_string" | "to_owned" | "into_os_string" | "clone" => {
             Value::text_as(text, "OsString")
         }
+        "as_encoded_bytes" | "into_encoded_bytes" => {
+            Value::list(text.bytes().map(|it| Value::Integer(it.into(), Whole::U8)))
+        }
         "as_os_str" => Value::text_as(text, "OsStr"),
         _ => return None,
     })
@@ -85,6 +88,9 @@ pub fn path_method<'a>(text: &str, name: &str, given: &[Value<'a>]) -> Option<Va
         ("file_name", []) => part(here.file_name()),
         ("extension", []) => part(here.extension()),
         ("file_stem", []) => part(here.file_stem()),
+        ("file_prefix", []) => part(here.file_prefix()),
+        ("is_empty", []) => Some(Value::Bool(text.is_empty())),
+        ("trim_prefix", [_]) => Some(path(here.strip_prefix(other).unwrap_or(here))),
         ("parent", []) => Some(Value::option(here.parent().map(path))),
         ("ancestors", []) => Some(Value::items(here.ancestors().map(path))),
         ("components", []) => Some(Value::items(here.components().map(component))),

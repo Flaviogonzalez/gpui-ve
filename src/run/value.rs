@@ -162,6 +162,7 @@ pub struct Map<'a> {
     pub hasher: Option<Value<'a>>,
 }
 
+#[derive(Default)]
 pub struct Range<'a> {
     pub start: Option<Value<'a>>,
     pub end: Option<Value<'a>>,
@@ -171,8 +172,10 @@ pub struct Range<'a> {
 pub struct Cell<'a> {
     pub ty: &'static str,
     pub value: Shared<Value<'a>>,
-    /// Who makes its value, the first time that someone asks for it.
-    pub make: RefCell<Option<Value<'a>>>,
+    /// Who makes its value, the first time that someone asks for it, and of what type it is.
+    pub make: RefCell<Option<(Value<'a>, Ty)>>,
+    /// It is where something of another already was, as with `Cell::from_mut`.
+    pub is_over: bool,
     pub lock: Lock,
 }
 
@@ -188,6 +191,7 @@ pub struct Spec {
     pub fill: Option<char>,
     pub align: Option<char>,
     pub plus: bool,
+    pub minus: bool,
     pub alternate: bool,
     pub zeros: bool,
     pub width: Option<usize>,
@@ -268,6 +272,8 @@ pub enum Place<'a> {
     Entry(Shared<Map<'a>>, Value<'a>),
     /// What a lock has, while someone has it.
     Guard(Shared<Value<'a>>, Guard<'a>),
+    /// From one byte to another of a text. What is put there takes the same.
+    Text(Rc<Place<'a>>, usize, usize),
     /// Inside of a value that is not shared: a field, or what a `Some` has.
     Part(Rc<Place<'a>>, usize),
 }
@@ -680,6 +686,10 @@ impl<'a> Place<'a> {
             Self::Item(list, index) => list.get(*index),
             Self::Entry(map, key) => map.borrow().at(key),
             Self::Part(whole, index) => whole.read().part(*index),
+            Self::Text(whole, start, end) => match whole.read().open() {
+                Value::Text(text) => text.get(*start..*end).map(Value::str),
+                _ => None,
+            },
         };
         // It can be another place.
         found.map_or(Value::Unknown, |found| found.read())
@@ -708,6 +718,13 @@ impl<'a> Place<'a> {
             Self::Field(it, name) => it.put(name, value),
             Self::Item(list, index) => list.put(*index, value),
             Self::Entry(map, key) => map.borrow_mut().put(key, value),
+            Self::Text(whole, start, end) => {
+                if let (Value::Text(all), Value::Text(it)) = (whole.read().open(), value) {
+                    let mut text = all.to_string();
+                    text.replace_range(*start..*end, &it);
+                    whole.write(Value::text_as(text, all.ty));
+                }
+            }
             Self::Part(whole, index) => {
                 let old = whole.read();
                 if let Value::Struct(it) = &old {
@@ -856,6 +873,7 @@ impl<'a> Value<'a> {
             ty,
             value: shared(value),
             make: RefCell::default(),
+            is_over: false,
             lock: Lock::default(),
         }))
     }
@@ -878,6 +896,7 @@ impl<'a> Value<'a> {
 
     pub fn number(&self) -> Option<f64> {
         match self {
+            Self::Integer(value, Whole::U128) => Some(*value as u128 as f64),
             Self::Integer(value, _) => Some(*value as f64),
             Self::Number(value, _) => Some(*value),
             Self::Default => Some(0.),
@@ -950,6 +969,7 @@ impl<'a> Value<'a> {
             Self::Tuple(values) => values.get(index).cloned(),
             Self::Variant(value) => value.fields.get(index).map(|it| it.1.clone()),
             Self::Struct(value) => value.fields.borrow().get(index).map(|it| it.1.clone()),
+            Self::Range(value) => [&value.start, &value.end].get(index).copied()?.clone(),
             _ => None,
         }
     }
@@ -966,6 +986,17 @@ impl<'a> Value<'a> {
                     *old = value;
                 }
                 Self::tuple(values)
+            }
+            Self::Range(it) => {
+                let (start, end) = match index {
+                    0 => (Some(value), it.end.clone()),
+                    _ => (it.start.clone(), Some(value)),
+                };
+                Self::Range(Rc::new(Range {
+                    start,
+                    end,
+                    is_closed: it.is_closed,
+                }))
             }
             Self::Variant(it) => {
                 let mut fields = it.fields.clone();

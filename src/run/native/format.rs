@@ -216,6 +216,7 @@ impl<'a> Machine<'a> {
         }
         Ok(match &value {
             Value::Unit => Some("()".into()),
+            Value::Text(text) if text.ty.ends_with("Arguments") => Some(text.to_string()),
             Value::Text(text) => Some(pad(format!("{:?}", &**text), spec, false)),
             Value::Char(char) => Some(pad(format!("{char:?}"), spec, false)),
             Value::Number(value, float) if spec.places.is_none() => {
@@ -293,6 +294,12 @@ impl<'a> Machine<'a> {
                             _ => (!text.is_empty()).then(|| "<uninit>".into()),
                         };
                         text.and_then(|it| around(&format!("{}(", cell.ty), vec![it], ")"))
+                    }
+                    (ty, _) if ty.starts_with("Lazy") && cell.make.borrow().is_some() => {
+                        Some(format!("{ty}(<uninit>)"))
+                    }
+                    (ty, Some(text)) if ty.starts_with("Lazy") => {
+                        around(&format!("{ty}("), vec![text], ")")
                     }
                     (ty @ ("Mutex" | "RwLock"), Some(text)) => Some(format!(
                         "{ty} {{ data: {text}, poisoned: {is_poisoned}, .. }}"
@@ -376,18 +383,31 @@ impl<'a> Machine<'a> {
                 done()
             }
             ("pad_integral", [is_positive, Value::Text(prefix), Value::Text(digits)]) => {
-                let sign = if is_positive.truth() == Some(false) {
-                    "-"
-                } else {
-                    ""
+                let sign = match is_positive.truth() {
+                    Some(false) => "-",
+                    _ if spec.plus => "+",
+                    _ => "",
                 };
                 let prefix = if spec.alternate { prefix } else { "" };
-                let text = signed(format!("{sign}{prefix}{digits}"), &spec);
+                let text = match spec.zeros {
+                    true => zeroed(sign, prefix, digits, &spec),
+                    false => pad(format!("{sign}{prefix}{digits}"), &spec, true),
+                };
                 formatter.borrow_mut().text += &text;
                 done()
             }
             ("alternate", []) => Some(Value::Bool(spec.alternate)),
             ("sign_plus", []) => Some(Value::Bool(spec.plus)),
+            ("sign_minus", []) => Some(Value::Bool(spec.minus)),
+            ("sign_aware_zero_pad", []) => Some(Value::Bool(spec.zeros)),
+            ("align", []) => Some(Value::option(spec.align.map(|it| {
+                let name = match it {
+                    '<' => "Left",
+                    '^' => "Center",
+                    _ => "Right",
+                };
+                super::made("Alignment", name, Vec::new())
+            }))),
             ("width", []) => size(spec.width),
             ("precision", []) => size(spec.places),
             ("fill", []) => Some(Value::Char(spec.fill.unwrap_or(' '))),
@@ -424,15 +444,34 @@ impl<'a> Machine<'a> {
             how: "?".into(),
             ..to.borrow().spec.clone()
         };
+        // Who writes it, for the ones that end with `_with`.
+        let (name, by_hand) = match name.strip_suffix("_with") {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
         let add = |machine: &mut Self, value: &Value<'a>, before: &str| -> Result<'a, ()> {
-            let text = machine.debugged(value, &spec)?;
-            let text = text.unwrap_or(UNKNOWN.to_string());
+            let text = if by_hand {
+                let to = shared(Formatter {
+                    text: String::new(),
+                    spec: spec.clone(),
+                });
+                machine.call(value, vec![Value::Formatter(to.clone())], &ANY)?;
+                to.take().text
+            } else {
+                let text = machine.debugged(value, &spec)?;
+                text.unwrap_or(UNKNOWN.to_string())
+            };
             texts.change(|texts| texts.push(Value::text(format!("{before}{text}"))));
             Ok(())
         };
         match (name, given) {
             ("field", [Value::Text(name), value]) => add(self, value, &format!("{name}: "))?,
-            ("field" | "entry" | "value", [value]) => add(self, value, "")?,
+            // It goes with the key that was said before.
+            ("value", [value]) => {
+                let key = texts.change(Vec::pop).as_ref().map(super::text_of);
+                add(self, value, &format!("{}: ", key.unwrap_or_default()))?;
+            }
+            ("field" | "entry" | "key", [value]) => add(self, value, "")?,
             ("entry", [key, value]) => {
                 let key = self.debugged(key, &spec)?.unwrap_or(UNKNOWN.to_string());
                 add(self, value, &format!("{key}: "))?;
@@ -457,6 +496,15 @@ impl<'a> Machine<'a> {
                 let mut texts: Vec<_> = texts.collect();
                 if name != "finish" {
                     texts.push("..".into());
+                }
+                // Without a name it is a tuple, which says that it is one.
+                if let (Some("debug_tuple"), true, [one], false) = (
+                    builder.ty.foreign(),
+                    start.is_empty(),
+                    &mut texts[..],
+                    spec.alternate,
+                ) {
+                    one.push(',');
                 }
                 let ends = match builder.ty.foreign() {
                     _ if texts.is_empty() && !start.is_empty() => (start.to_string(), ""),
@@ -492,7 +540,9 @@ fn joined(start: &str, texts: Vec<String>, end: &str, is_pretty: bool) -> String
             text += &format!("    {line}\n");
         }
         // The comma goes before the end of the line.
-        text.insert(text.len() - 1, ',');
+        if it != ".." {
+            text.insert(text.len() - 1, ',');
+        }
     }
     text + end.trim_start()
 }
@@ -531,7 +581,11 @@ fn signed(text: String, spec: &Spec) -> String {
         .into_iter()
         .find(|it| digits.starts_with(it));
     let prefix = prefix.filter(|_| spec.alternate).unwrap_or("");
-    let digits = &digits[prefix.len()..];
+    zeroed(sign, prefix, &digits[prefix.len()..], spec)
+}
+
+/// The zeros go after what is before the digits.
+fn zeroed(sign: &str, prefix: &str, digits: &str, spec: &Spec) -> String {
     let width = spec
         .width
         .unwrap_or(0)
@@ -555,6 +609,7 @@ fn integer(value: i128, whole: Whole, spec: &Spec) -> String {
         ("o", false) => format!("{bits:o}"),
         ("o", true) => format!("{bits:#o}"),
         ("e", _) => format!("{value:e}"),
+        ("E", _) => format!("{value:E}"),
         _ => whole.write(value),
     };
     signed(text, spec)
@@ -600,7 +655,7 @@ fn spec(how: &str, mut count: impl FnMut(&str) -> Option<usize>) -> Option<Spec>
         None => false,
     };
     spec.plus = take(&mut rest, "+");
-    take(&mut rest, "-");
+    spec.minus = take(&mut rest, "-");
     spec.alternate = take(&mut rest, "#");
     spec.zeros = !rest.starts_with("0$") && take(&mut rest, "0");
     let size = |rest: &mut &str, count: &mut dyn FnMut(&str) -> Option<usize>| {
